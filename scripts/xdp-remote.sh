@@ -1,0 +1,67 @@
+#!/bin/sh
+# Remote XDP test on a real Linux host, driven from this machine.
+#
+#   scripts/xdp-remote.sh root@host [interface]
+#
+# 1. Runs the XDP unit tests (BPF_PROG_TEST_RUN) on the host's kernel and
+#    CPU, including the per-packet cost of each path.
+# 2. Attaches gslbd's filter to the interface in native (driver) mode,
+#    policing only UDP port 15353, which nothing else uses, and checks that
+#    the kernel reports a driver-mode attachment.
+# 3. Sends a paced stream (3000 packets/s for 5 s, ~2 Mbit/s) from this
+#    machine to that port and checks that the filter passed exactly its
+#    budget (50/s + 1 s of burst) and dropped the rest. The host firewall
+#    is not touched: XDP sees packets before iptables, so its counters are
+#    valid even where the firewall then drops what passed.
+#
+# Safety: gslbd holds the XDP attachment through a BPF link, which the
+# kernel releases when the process exits, and gslbd runs under `timeout`,
+# so the filter is gone after at most 150 s even if this script or the SSH
+# session dies. Only UDP to port 15353 is ever dropped.
+set -eu
+host=$1
+iface=${2:-eth0}
+port=15353
+dir=/root/gslbd-xdp-test
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+arch=$(ssh "$host" uname -m)
+case $arch in x86_64) goarch=amd64 ;; aarch64) goarch=arm64 ;; *) echo "unsupported $arch"; exit 1 ;; esac
+CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -trimpath -o "$tmp/gslbd" ./cmd/gslbd
+CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go test -c -o "$tmp/xdpfilter.test" ./internal/xdpfilter
+go build -o "$tmp/xdpprobe" ./scripts/xdpprobe
+
+addr=$(ssh "$host" "ip -4 -o addr show dev $iface" | awk '{print $4}' | cut -d/ -f1 | head -1)
+cat > "$tmp/gslb.yaml" <<EOF
+listen: {dns: ["$addr:$port"], admin: "127.0.0.1:18053"}
+zones: [{name: gslb.test, ns: [ns1.example.net, ns2.example.net]}]
+domains: [{name: app.gslb.test, backends: [{addr: 192.0.2.1}]}]
+xdp: {interface: $iface, mode: native, queries_per_second: 50, burst: 1s, unverified_queries_per_second_per_cpu: 200}
+EOF
+ssh "$host" "rm -rf $dir && mkdir -p $dir"
+scp -q "$tmp/gslbd" "$tmp/xdpfilter.test" "$tmp/gslb.yaml" "$host:$dir/"
+
+echo "== host"
+ssh "$host" "uname -r; lscpu | grep 'Model name'; ethtool -i $iface | head -1"
+echo "== unit tests on the host kernel"
+ssh "$host" "cd $dir && ./xdpfilter.test -test.v -test.count=1 2>&1 | grep -E '^(--- |ok|FAIL)|ns/packet'"
+
+echo "== native attach"
+ssh "$host" "cd $dir && (timeout 150 ./gslbd -config gslb.yaml > gslbd.log 2>&1 &) && for i in \$(seq 50); do curl -sf http://127.0.0.1:18053/readyz >/dev/null && break; sleep 0.2; done"
+ssh "$host" "ip -d link show $iface | grep -oE 'prog/xdp[a-z]* id [0-9]+|xdpgeneric|xdp '; grep -o '\"xdp pre-filter attached.*' $dir/gslbd.log | head -1 | cut -c1-300"
+if ssh "$host" "ip -d link show $iface" | grep -q xdpgeneric; then echo "FAIL: generic mode"; exit 1; fi
+
+echo "== paced stream from here"
+"$tmp/xdpprobe" -addr "$addr:$port" -mode flood -rate 3000 -dur 5s
+sleep 1
+ssh "$host" "curl -s http://127.0.0.1:18053/metrics | grep '^gslb_xdp_packets_total'"
+m=$(ssh "$host" "curl -s http://127.0.0.1:18053/metrics")
+pass=$(echo "$m" | awk '/^gslb_xdp_packets_total\{action="pass"\}/ {print int($2)}')
+drop=$(echo "$m" | awk '/^gslb_xdp_packets_total\{action="drop_(rate|unverified)"\}/ {s += $2} END {print int(s)}')
+
+echo "== detach"
+ssh "$host" "pkill -TERM -x gslbd || true; sleep 2; echo attached after exit: \$(ip -d link show $iface | grep -c 'prog/xdp'); rm -rf $dir"
+echo "passed $pass, dropped $drop (budget: 50/s x 5 s + 50 of burst = 300)"
+if [ "$pass" -lt 250 ] || [ "$pass" -gt 360 ] || [ "$drop" -lt 10000 ]; then echo FAIL; exit 1; fi
+echo OK

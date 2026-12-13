@@ -1,0 +1,124 @@
+# Standards compliance
+
+This file records the standards gslbd follows as an authoritative-only DNS
+server. The RFC text was read from rfc-editor.org, and status and update
+relations from its index. IANA registries were checked on 2026-11-18.
+
+**Status values:**
+
+- **Done:** implemented and tested; the Test column names the test.
+- **Partial:** partly implemented.
+- **Gap:** not implemented.
+- **N/A:** does not apply to an authoritative server with no delegations
+  and no zone transfers.
+
+Test names starting with `Test…` are in [e2e/](../e2e/), which runs the real
+binary over real sockets, or in the package's unit tests.
+
+## Application layer: DNS
+
+| RFC / BCP | Requirement for an authoritative server | Status | Test |
+|---|---|---|---|
+| 1035 §4.1.1 | Copy OPCODE and RD; Z zero; NOTIMP and REFUSED codes | Done | `TestRFCCompliance` 8.6/8.7 |
+| 1035 §4.2.1, 2181 §9 | 512 bytes without EDNS, else TC; TC only when a required RRset doesn't fit | Done | `TestTruncation`, `TestDNSProtocol` |
+| 1035 §4.2.2, 7766, 9210 (BCP 235) | TCP mandatory; pipelining; idle timer reset only on complete messages; per-source limits (25, per §4.5); never refuse a query because another transport would work | Done | `TestHostileInput`, `TestChaosTCPExhaustion` |
+| 7828 | edns-tcp-keepalive: over TCP only, idle timeout in 100 ms units; ignored over UDP | Done | `TestRFCCompliance`, `TestNSIDAndKeepalive` |
+| 2181 §4.1 | Reply from the address the query was sent to | Done (IP_PKTINFO / IPV6_PKTINFO on wildcard binds) | `TestWildcardBindReplySource` |
+| 2181 §5.2, §8 | Same TTL within an RRset; TTL ≤ 2³¹−1 | Done (schema) | `TestValidation` |
+| 2182 (BCP 16), 10001 (BCP 91) §4.1 | ≥2 name servers on different networks; ≥2 reachable over IPv4 and ≥2 over IPv6 | Partial: `-check` warns below 2 NS; address families are a deployment property | `TestDeploymentGuidance` |
+| 10001 §4.1 | Don't receive queries on IPv4-embedded IPv6 addresses | Done (listen addresses rejected) | `TestValidation` |
+| 2308, 8020 | SOA in NXDOMAIN/NODATA with TTL = min(TTL, MINIMUM); empty non-terminals are NODATA | Done | `TestNegativeAnswers`, `TestDNSProtocol` |
+| 3597 | Unknown types handled transparently (NODATA at existing names) | Done | `TestRFCCompliance` |
+| 4343, 5452 | Case-insensitive match; case preserved (0x20) | Done | `TestAddressAnswerEchoesCase` |
+| 6891 | OPT only if the query had one; BADVERS; ignore unknown options and flags; FORMERR keeps the OPT; sizes below 512 count as 512 | Done | `TestRFCCompliance` 8.2–8.5, `TestECSScope` |
+| 7871 | ECS: FORMERR on bad fields; echo FAMILY/SOURCE/ADDRESS; SCOPE equal to source when the answer depends on it, 0 on negative answers | Done | `TestECSScope`, `TestRFCCompliance` |
+| 7873 + 9018 | Cookies: SipHash-2-4 server cookie; 1 h validity, 5 min skew, renewal after 30 min; FORMERR on bad length; QDCOUNT=0 cookie queries; configurable secret shared across anycast | Done (never enforced; no BADCOOKIE outside §5.4) | `TestRFC9018Vectors` (all appendix vectors), `TestCookies`, `TestRFCCompliance` |
+| 8482 | Minimal ANY | Done (address records only) | unit tests |
+| 8906 (BCP 231) | Answer everything correctly: the §8 probes | Done | `TestRFCCompliance` |
+| 8914 | Extended DNS Errors: 20 for REFUSED outside the zones; 21 for transfers, non-IN classes and opcodes; 0 with text for "no healthy backend"; dropped first when space is short | Done | `TestEDE`, `TestRFCCompliance` |
+| 5001 | NSID only when asked; empty by default (no host names leaked) | Done | `TestNSIDAndKeepalive`, `TestRFCCompliance` |
+| 9619 | QDCOUNT > 1 → FORMERR; QDCOUNT 0 is not malformed | Done | `TestRFCCompliance` |
+| 9824 §3.5 | An explicit NXNAME query → FORMERR plus EDE 30 | Done | `TestEDE` |
+| 9715 | No IPv6 fragmentation; DF without trusting PMTU updates (`IP_PMTUDISC_OMIT`); responses ≤ 1400 | Done (1232 default, 1400 maximum) | `TestSocketOptions`, `TestValidation` |
+| 9460 | Additional A/AAAA for in-zone SVCB targets | N/A (no SVCB served) | — |
+| 9471 | Glue in referrals | N/A (no delegations) | — |
+| 9364 (BCP 237), 9904, 9905 | DNSSEC: sign with algorithm 13 or 15; never RSASHA1 | Done (NSEC, not NSEC3). Algorithms 13 and 15 are validated under `GODEBUG=fips140=only`. The loader also accepts 8 (RSASHA256) and 14 (ECDSAP384SHA384). RSASHA1 is rejected | `TestDNSSEC`, `TestDNSSECRollover`, `TestFIPS`, `internal/dnssec` |
+| 9250, 9539 | DoQ; opportunistic encrypted transport to authoritative servers | Optional, not done | — |
+| 9567, 9660, 10029 | Error reporting, ZONEVERSION, multiple QTYPEs | Optional, not done | — |
+
+## Transport and network layers
+
+| Source | Requirement | Status | Test |
+|---|---|---|---|
+| RFC 9715 R2, appendix C | UDP sockets: `IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER` = OMIT, falling back to DONT | Done | `TestSocketOptions` |
+| RFC 7873 §5.2.3 with RRL | Rate-limited client-cookie-only queries get BADCOOKIE and a fresh cookie | Done | `TestRateLimitInResponder` |
+| RFC 10001 §3.2 | TCP MSS ≤ 1388 | Done (`TCP_MAXSEG` on listeners) | `TestSocketOptions` |
+| RFC 8085 (BCP 145) | UDP datagrams no larger than the path MTU; don't rely on ICMP | Done (size limits; ICMP never trusted) | — |
+| RFC 9293, 8504, 8200 | TCP MSS option, ISNs, blind-reset protection; IPv6 fragmentation rules | Host OS (Linux) | — |
+| RFC 4890 | Don't filter ICMPv6 Packet Too Big | Operator firewall | — |
+
+## ICANN guidance
+
+ICANN does not set protocol standards; under RFC 2860, IANA records
+parameters as RFCs direct. What ICANN publishes for operators is KINDNS, a
+voluntary set of practices. These are its practices for "other SLD zones":
+
+| KINDNS practice | gslbd |
+|---|---|
+| 1. Zones signed with DNSSEC | Done when a zone lists `dnssec.keys`. Unsigned zones stay unsigned |
+| 2. Zone transfers restricted | All AXFR/IXFR refused (EDE 21) |
+| 3. Zone file integrity controlled | Configuration validated by the schema and Go before it applies; every generation's SHA-256 is listed; keep the config in version control |
+| 4. Authoritative and recursive service separate | Authoritative only: REFUSED outside the zones, RA=0 |
+| 5. ≥2 name servers on different subnets and sites | `gslbd -check` warns; anycast deployment |
+| 6. Monitoring | OTLP metrics, `/healthz` through the data path, live query log |
+| Platform hardening: restrict management access | Admin binds to localhost by default; configuration changes are refused from non-loopback clients |
+
+SSAC SAC065 recommends response rate limiting for authoritative servers.
+It is done: RRL with the GCRA from ITU-T I.371 Annex A, as in BIND. The
+parameters are the ones in that annex: emission interval T = 1/rate and
+burst tolerance τ (one second of credit in the userspace table; `period_ns`
+and `burst_ns` in the XDP program). TCP and clients with a valid DNS
+cookie are exempt; tests: `TestRateLimit`, `TestChaosReflectionAttack`. The
+XDP pre-filter enforces the same per-network budget in the driver, and
+checks the DNS server cookie (SipHash-2-4, the same construction as
+`internal/dnsserver`) so a random-source flood is held to a per-CPU budget.
+Tests: `TestXDPFloodFilter`, `TestXDPSpoofedFlood` (`make chaos`).
+
+## DNSSEC
+
+Address answers depend on health, so the zone is not signed once and
+forgotten. What does not depend on health (SOA, NS, DNSKEY, CDS, CDNSKEY,
+CSYNC, the NSEC chain) is signed when the zone is loaded and again when a
+signature must be refreshed or a key changes state. Each distinct address
+RRset is signed once and cached, so signing follows health changes, not
+the query rate. Workers read the signed data with no lock.
+
+What is implemented:
+
+- BIND key files (`K<zone>.+<alg>+<tag>.key` and `.private`), written by
+  `gslbd -dnssec-keygen` and readable by BIND's tools.
+- Key timing (RFC 7583): Publish, Activate, Inactive, Delete, and
+  SyncPublish/SyncDelete for CDS/CDNSKEY. The state is a function of the
+  file and the clock. A loop re-signs at the next key event or signature
+  refresh, and at least once a minute.
+- KSK signs DNSKEY, CDS and CDNSKEY. ZSK signs everything else. A key with
+  the SEP flag is the KSK.
+- NSEC (RFC 4034 §4, RFC 4035), not NSEC3 and not compact denial (RFC 9824).
+  An NXNAME query is still FORMERR (the query rule in the table above).
+- CDS and CDNSKEY (RFC 7344) for the parent, including the RFC 8078 delete
+  signal. RFC 9615 signal records can be published in another zone.
+- CSYNC (RFC 7477) when configured, signed by the ZSK, so a parent may copy
+  the NS set.
+- Validators: `TestDNSSEC` and `TestDNSSECRollover` check answers with
+  BIND's delv and Unbound, anchored at the DS a parent would hold.
+  `TestFIPS` repeats algorithm 13 and 15 with the certified Go module and
+  `GODEBUG=fips140=only`.
+
+Not implemented, and not claimed:
+
+- AXFR, IXFR and NOTIFY. Transfers are refused (EDE 21).
+- DoQ (RFC 9250).
+- NAPTR and SRV as steered record types.
+- NSEC3, and RFC 9824 compact denial.
+- Acting as the parent: gslbd publishes CDS/CDNSKEY. It does not update a
+  parent's DS (RFC 10026, SAC126, SAC136).

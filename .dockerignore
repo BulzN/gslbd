@@ -1,0 +1,11 @@
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+!examples/
+!deploy/container.yaml
+!scripts
+scripts/*
+!scripts/fips-build.sh
+!scripts/fips-module

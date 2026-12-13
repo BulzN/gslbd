@@ -1,0 +1,23 @@
+version: "2"
+linters:
+  enable: [gosec, errorlint, bodyclose, noctx, prealloc, unconvert, misspell]
+  settings:
+    errcheck:
+      # Metrics are written to an http.ResponseWriter; a failed write means
+      # the scraper went away and there is nothing to do about it.
+      exclude-functions: [fmt.Fprint, fmt.Fprintf]
+    gosec:
+      excludes:
+        - G115 # DNS wire encoding splits integers into bytes on purpose
+        - G404 # math/rand/v2 drives load distribution and jitter, not secrets
+        - G304 # the config path is operator input by design
+        - G703 # ... including from GSLBD_CONFIG (taint analysis of the same path)
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [noctx, gosec, errcheck, prealloc, bodyclose]
+      # unsafe is confined to this one file: the kernel ABI for recvmmsg and
+      # sendmmsg. Audited; keep it out of every other file.
+      - path: internal/dnsserver/udp_linux\.go
+        linters: [gosec]
+        text: G103

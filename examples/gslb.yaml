@@ -1,0 +1,110 @@
+# gslbd example. Validate with: gslbd -check -config examples/gslb.yaml
+listen:
+  dns: ["127.0.0.1:5353"]   # production: the node's anycast/service IPs on :53
+  admin: "127.0.0.1:9353"   # /metrics, /readyz, /api/v1/status, /debug/pprof
+
+dns:
+  max_udp_size: 1232        # DNS flag day 2020 / RFC 9715 (max 1400); larger answers fall back to TCP
+  max_tcp_conns_per_source: 25  # RFC 9210 4.5
+  nsid: ""                  # RFC 5001 identifier for anycast debugging; empty: never sent
+  # RFC 9018 cookie secret (32 hex digits). Set the same value on every
+  # anycast instance; empty draws a random one per process.
+  cookie_secret: ""
+  shed_after: 1s            # drop queries that waited longer in the kernel buffer (Linux)
+
+# Response Rate Limiting (BIND's RRL; ICANN SSAC SAC065): identical
+# responses to one client /24 (/56) are limited so gslbd cannot be used to
+# reflect traffic at a spoofed victim. TCP and valid-cookie clients are
+# exempt. Real resolvers cache, so they stay far below this.
+rate_limit:
+  responses_per_second: 20
+  window: 15s
+  slip: 2                   # every 2nd limited response is TC=1 (send the client to TCP)
+
+# XDP pre-filter (Linux, CAP_BPF + CAP_NET_ADMIN; edge DNS nodes, not
+# restricted Kubernetes pods): a per-source-network query budget enforced in
+# the network driver, so a flood from a few networks never reaches gslbd.
+xdp:
+  interface: ""             # e.g. eth0; empty: off
+  mode: auto                # native needs driver support; generic works anywhere
+  queries_per_second: 1000  # per /24 (/56); resolvers that cache stay far below
+  exempt: []                # big resolver farms you know, monitoring
+
+lifecycle:
+  shutdown_delay: 0s        # Kubernetes: 5s, so endpoints drain before sockets close
+  watch_interval: 0s        # Kubernetes: 10s, to pick up ConfigMap updates
+
+health:
+  # Size with Little's law: worst-case probes in flight = sum over targets of
+  # timeout/interval. `gslbd -check` prints it and warns when this is lower.
+  max_in_flight: 256
+
+telemetry:
+  # OTLP/HTTP (JSON) push to an OpenTelemetry Collector; metrics are also on
+  # the admin port in Prometheus text. Logs go to stderr as OTel log records.
+  otlp_endpoint: ""         # e.g. http://localhost:4318
+  export_interval: 10s
+
+zones:
+  - name: gslb.example.com  # delegate this from the parent zone to your gslbd nodes
+    ns: [ns1.example.net, ns2.example.net]
+    minimum: 30             # negative caching TTL cap
+
+checks:
+  web:
+    type: http              # tcp, http or https
+    path: /healthz
+    expect: "200-299"
+    interval: 2s
+    timeout: 1s
+    rise: 2                 # consecutive passes to come up
+    fall: 3                 # consecutive failures to go down
+
+# Client network -> region. Clients come from EDNS Client Subnet when the
+# resolver sends it, else the resolver address. Longest prefix wins.
+# fallback is the ordered list of regions to use when a region has nothing
+# healthy enough (gdnsd datacenter lists), before falling back to everything.
+topology:
+  eu: {networks: [10.10.0.0/16], fallback: [us]}
+  us: {networks: [10.20.0.0/16], fallback: [eu]}
+
+domains:
+  # Geo steering with failover across regions: EU clients get EU backends,
+  # US clients get US backends, everyone else gets all of them. A region with
+  # less than up_threshold of its weight up (default 0.5) hands its clients
+  # to its fallback region instead of piling them onto its last survivors.
+  - name: app.gslb.example.com
+    ttl: 30
+    check: web
+    up_threshold: 0.5
+    backends:
+      - {addr: 192.0.2.10, port: 8080, region: eu}
+      - {addr: 192.0.2.11, port: 8080, region: eu}
+      - {addr: 198.51.100.10, port: 8080, region: us}
+
+  # Active/standby: priority 0 serves while any of it is healthy. warmup
+  # keeps the standby warm with 2% of answers; rampup brings a recovered
+  # backend back over 30s instead of all at once.
+  - name: db.gslb.example.com
+    ttl: 10
+    check: web
+    on_all_down: servfail   # never hand out a dead primary
+    warmup: 0.02
+    rampup: 30s
+    backends:
+      - {addr: 192.0.2.20, port: 8080, priority: 0}
+      - {addr: 198.51.100.20, port: 8080, priority: 1}
+
+  # Weighted canary with sticky clients: 10% of client networks land on
+  # the canary and stay there while it is healthy.
+  - name: api.gslb.example.com
+    check: web
+    affinity: client
+    backends:
+      - {addr: 192.0.2.30, port: 8080, weight: 9}
+      - {addr: 192.0.2.31, port: 8080, weight: 1}
+
+  # Static records (no check), e.g. in-zone name server addresses.
+  - name: ns1.gslb.example.com
+    ttl: 3600
+    backends: [{addr: 192.0.2.53}]

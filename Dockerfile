@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1
+# OCI image for gslbd, FIPS 140-3: Red Hat Hardened Images (images.redhat.com,
+# served from registry.access.redhat.com/hi, no subscription needed), pinned
+# by digest (OpenSSF Scorecard "Pinned-Dependencies"); refresh deliberately.
+#
+# Builder: Red Hat's Go 1.27 toolchain. The binary is static (CGO off) and
+# links the Go Cryptographic Module v1.0.0 (GOFIPS140=v1.0.0). The required
+# build id is scripts/fips-module (CMVP certificate #5247). FIPS status
+# lives in the binary; the final image holds no other cryptography.
+FROM registry.access.redhat.com/hi/go:1.27-fips-builder@sha256:14164c3643a04ddf8bc2f1193e316d84f80d675a53894fa5fd0563253f34fb1a AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+# go mod verify: every module matches go.sum, whose hashes are anchored in
+# the sum.golang.org transparency log.
+RUN go mod download && go mod verify
+COPY cmd ./cmd
+COPY internal ./internal
+COPY scripts/fips-build.sh scripts/fips-module ./scripts/
+# Static, reproducible binary: no cgo, no build paths, no build id.
+# scripts/fips-build.sh fails unless the certified module is the one linked.
+RUN sh ./scripts/fips-build.sh /out/gslbd -trimpath -buildvcs=false -ldflags="-s -w -buildid=" ./cmd/gslbd
+
+# Hardened static base: CA certificates, time zone data and a non-root user
+# (65532); no shell, no package manager, no libc. The process listens on
+# unprivileged ports (5353, 9353): map 53 to 5353 in the Service or with -p,
+# so the container needs no capabilities at all.
+FROM registry.access.redhat.com/hi/static@sha256:cac22d5a26d90c14801f8e48cc99dcb8a08f270cdc9ebaa205ac5b29f8a3d2fa
+COPY --from=build /out/gslbd /gslbd
+COPY deploy/container.yaml /etc/gslbd/gslb.yaml
+USER 65532:65532
+EXPOSE 5353/udp 5353/tcp 9353/tcp
+LABEL org.opencontainers.image.title="gslbd" \
+      org.opencontainers.image.description="Authoritative DNS GSLB with health checks, geo steering, RRL, DNSSEC and an XDP pre-filter" \
+      org.opencontainers.image.base.name="registry.access.redhat.com/hi/static"
+# FIPS mode on (the module's self-tests and integrity check run at start).
+ENV GSLBD_CONFIG=/etc/gslbd/gslb.yaml GODEBUG=fips140=on
+ENTRYPOINT ["/gslbd"]

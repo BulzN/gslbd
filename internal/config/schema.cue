@@ -1,0 +1,151 @@
+// Schema of the gslbd configuration. gslbd embeds this file and validates
+// every configuration against #Config, YAML or CUE alike, before applying
+// defaults and checking cross-references (zones, checks, regions) in Go.
+//
+// Operators can validate without gslbd:
+//   cue vet -d '#Config' internal/config/schema.cue gslb.yaml
+// or write the configuration in CUE (see examples/gslb.cue) and let
+// comprehensions generate many similar domains.
+//
+// Definitions are closed: an unknown or misspelled key is an error.
+package gslb
+
+import (
+	"net"
+	"strings"
+)
+
+// A domain name as written by operators; gslbd lower-cases it and drops a
+// trailing dot. RFC 1035 2.3.4: labels of 1..63 octets, names <= 253.
+#Name: string & =~"^[A-Za-z0-9_-]{1,63}(\\.[A-Za-z0-9_-]{1,63})*\\.?$" & strings.MaxRunes(254)
+
+// A Go duration, e.g. "250ms", "2s", "1h30m".
+#Duration: string & =~"^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+
+// RFC 2181 section 8: a TTL is an unsigned 32-bit number whose most
+// significant bit must be zero.
+#TTL: int & >=0 & <=2147483647
+
+#Port: int & >=0 & <=65535
+
+#Config: {
+	listen?: {
+		dns?: [...string]
+		admin?: string
+	}
+	dns?: {
+		// RFC 9715 R3: keep UDP responses at or under 1400 octets.
+		max_udp_size?:  int & >=512 & <=1400
+		max_tcp_conns?: int & >=1
+		// RFC 9210 4.5 suggests 150 total, 25 per source, 10 s idle.
+		max_tcp_conns_per_source?: int & >=1
+		tcp_idle_timeout?:         #Duration
+		// Drop UDP queries older than this in the socket buffer (Linux).
+		shed_after?: #Duration
+		// RFC 5001 name server identifier, sent only when a query asks for it.
+		// Empty: never sent (RFC 5001 3.1 advises against leaking host names).
+		nsid?: string & strings.MaxRunes(64)
+		// RFC 9018 cookie secret, 128 bits in hex. Share it across anycast
+		// instances so a client's server cookie stays valid on any of them.
+		// Empty: a random secret per process.
+		cookie_secret?: "" | =~"^[0-9a-fA-F]{32}$"
+	}
+	health?: {
+		max_in_flight?: int & >=1
+		startup_wait?:  #Duration
+	}
+	telemetry?: {
+		otlp_endpoint?:   "" | =~"^https?://"
+		export_interval?: #Duration
+	}
+	rate_limit?: {
+		responses_per_second?: number & >=0
+		window?:               #Duration
+		slip?:                 int & >=0 & <=10
+		ipv4_prefix?:          int & >=8 & <=32
+		ipv6_prefix?:          int & >=16 & <=128
+		table_size?:           int & >=64 & <=4194304
+		exempt?: [...net.IPCIDR]
+	}
+	xdp?: {
+		interface?:          string
+		mode?:               "auto" | "native" | "generic"
+		queries_per_second?: number & >0
+		burst?:              #Duration
+		ipv4_prefix?:        int & >=8 & <=32
+		ipv6_prefix?:        int & >=16 & <=128
+		table_size?:         int & >=1024 & <=16777216
+		exempt?: [...net.IPCIDR]
+		unverified_queries_per_second_per_cpu?: number & >=0
+	}
+	lifecycle?: {
+		shutdown_delay?: #Duration
+		watch_interval?: #Duration
+	}
+	zones: [#Zone, ...#Zone]
+	checks?: [string]: #Check
+	topology?: [string]: #Region
+	domains?: [...#Domain]
+}
+
+#Zone: {
+	name: #Name
+	ttl?: #TTL
+	// RFC 2182 (BCP 16): at least two name servers, on different networks.
+	ns: [#Name, ...#Name]
+	hostmaster?: #Name
+	serial?:     int & >=0 & <=4294967295
+	refresh?:    #TTL
+	retry?:      #TTL
+	expire?:     #TTL
+	minimum?:    #TTL
+	dnssec?: {
+		keys: [string, ...string]
+		signature_validity?: #Duration
+		signature_refresh?:  #Duration
+		inception_offset?:   #Duration
+		dnskey_ttl?:         #TTL
+		remove_ds?:          bool
+		csync?:              bool
+	}
+}
+
+#Check: {
+	type:  "tcp" | "http" | "https"
+	port?: #Port
+	path?: =~"^/"
+	host?: string
+	// A status or a status range, e.g. 200 or "200-299".
+	expect?:          (int & >=100 & <=599) | =~"^[1-5][0-9]{2}(-[1-5][0-9]{2})?$"
+	interval?:        #Duration
+	timeout?:         #Duration
+	rise?:            int & >=1
+	fall?:            int & >=1
+	tls_skip_verify?: bool
+}
+
+#Region: {
+	networks: [...net.IPCIDR]
+	fallback?: [...string]
+}
+
+#Domain: {
+	name:          #Name
+	ttl?:          #TTL
+	max_answers?:  int & >=1 & <=16
+	on_all_down?:  "fail_open" | "servfail"
+	affinity?:     "" | "client"
+	up_threshold?: number & >=0 & <=1
+	rampup?:       #Duration
+	warmup?:       number & >=0 & <=0.5
+	check?:        string
+	backends: [#Backend, ...#Backend]
+}
+
+#Backend: {
+	addr:      net.IP
+	port?:     #Port
+	weight?:   int & >=0 & <=1000000
+	priority?: int & >=0 & <=4294967295
+	region?:   string
+}

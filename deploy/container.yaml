@@ -1,0 +1,17 @@
+# Default configuration baked into the image: wildcard binds on
+# unprivileged ports (map 53 -> 5353 outside), so the container needs no
+# capabilities. PKTINFO makes wildcard binds reply from the queried address.
+# Replace it with your own (mount at /etc/gslbd/gslb.yaml or set
+# GSLBD_CONFIG).
+listen:
+  dns: ["0.0.0.0:5353"]
+  admin: "0.0.0.0:9353"   # write endpoints accept loopback clients only
+lifecycle:
+  shutdown_delay: 5s      # drain while /readyz fails, before sockets close
+  watch_interval: 10s     # pick up ConfigMap updates without a signal
+zones:
+  - name: gslb.example.com
+    ns: [ns1.example.net, ns2.example.org]
+domains:
+  - name: app.gslb.example.com
+    backends: [{addr: 192.0.2.10}, {addr: 198.51.100.10}]

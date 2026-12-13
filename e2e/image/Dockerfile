@@ -1,0 +1,11 @@
+# Test image for make e2e, make chaos and make generate: the Go toolchain of
+# the build image plus what the suites drive from outside gslbd.
+#   iproute2        network namespaces, veth pairs, tc netem
+#   bind9-dnsutils  delv: BIND's DNSSEC validator
+#   unbound-host    Unbound's validator (libunbound): the second, independent one
+#   clang, llvm, libbpf-dev   bpf2go, to regenerate the XDP objects
+FROM golang:1.27@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends iproute2 bind9-dnsutils unbound-host clang llvm libbpf-dev \
+ && rm -rf /var/lib/apt/lists/* \
+ && ln -sf /usr/include/$(uname -m)-linux-gnu/asm /usr/include/asm

@@ -1,0 +1,7 @@
+# build output
+/gslbd
+*.test
+*.out
+*.pprof
+/dist/
+.DS_Store
