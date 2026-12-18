@@ -3,7 +3,7 @@ linters:
   enable: [gosec, errorlint, bodyclose, noctx, prealloc, unconvert, misspell]
   settings:
     errcheck:
-      # Metrics are written to an http.ResponseWriter; a failed write means
+      # Metrics are written to an http.ResponseWriter. A failed write means
       # the scraper went away and there is nothing to do about it.
       exclude-functions: [fmt.Fprint, fmt.Fprintf]
     gosec:
@@ -17,7 +17,7 @@ linters:
       - path: _test\.go
         linters: [noctx, gosec, errcheck, prealloc, bodyclose]
       # unsafe is confined to this one file: the kernel ABI for recvmmsg and
-      # sendmmsg. Audited; keep it out of every other file.
+      # sendmmsg. Audited. Keep it out of every other file.
       - path: internal/dnsserver/udp_linux\.go
         linters: [gosec]
         text: G103

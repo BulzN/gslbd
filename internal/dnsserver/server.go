@@ -28,10 +28,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"cng-gslb/internal/querylog"
-	"cng-gslb/internal/rrl"
-	"cng-gslb/internal/state"
-	"cng-gslb/internal/telemetry"
+	"github.com/BulzN/gslbd/internal/querylog"
+	"github.com/BulzN/gslbd/internal/rrl"
+	"github.com/BulzN/gslbd/internal/state"
+	"github.com/BulzN/gslbd/internal/telemetry"
 )
 
 // Options tunes the server.
@@ -40,8 +40,10 @@ type Options struct {
 	MaxTCPConns          int
 	MaxTCPConnsPerSource int // RFC 9210 4.5 suggests 25
 	TCPIdle              time.Duration
-	NSID                 []byte        // RFC 5001 identifier; empty: never sent
-	CookieSecret         [16]byte      // RFC 9018; share across anycast instances
+	NSID                 []byte   // RFC 5001 identifier; empty: never sent
+	CookieSecret         [16]byte // RFC 9018; share across anycast instances
+	PrevCookieSecret     [16]byte // previous secret, accepted during rollover (RFC 9018 §5)
+	HasPrevCookie        bool
 	RateLimit            *rrl.Config   // nil: no response rate limiting
 	ShedAfter            time.Duration // drop UDP queries older than this in the socket buffer; 0: never
 }

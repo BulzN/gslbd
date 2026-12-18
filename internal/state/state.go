@@ -13,17 +13,17 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	"cng-gslb/internal/config"
-	"cng-gslb/internal/dnssec"
-	"cng-gslb/internal/health"
-	"cng-gslb/internal/telemetry"
+	"github.com/BulzN/gslbd/internal/config"
+	"github.com/BulzN/gslbd/internal/dnssec"
+	"github.com/BulzN/gslbd/internal/health"
+	"github.com/BulzN/gslbd/internal/telemetry"
 )
 
 // Snapshot is an immutable view of everything the DNS server answers from.
@@ -55,6 +55,7 @@ type Zone struct {
 	TTL    uint32   // SOA and NS records
 	NegTTL uint32   // negative answers: min(TTL, SOA minimum), RFC 2308
 	SOA    []byte   // SOA RDATA in wire format
+	Serial uint32   // SOA SERIAL, copied into ZONEVERSION (RFC 9660)
 	NS     [][]byte // NS RDATA (target names) in wire format
 
 	Sec *dnssec.Zone // nil: unsigned
@@ -86,10 +87,64 @@ type Backend struct {
 	Region   uint16         // 0: none
 	Health   *health.Status // nil: not checked, always up
 	hash     uint64         // of Addr, for rendezvous hashing
+	pin      *atomic.Uint32 // operator override, see Pin, nil for none
+	picks    *atomic.Uint64 // sampled first answers, with affinity only, see Answers
+}
+
+// answerSample is how many queries go by for each one counted in picks.
+// Counting every query would make all cores write one cache line per answer.
+const answerSample = 16
+
+// Answers estimates how many queries had this backend as their first answer
+// since the configuration was loaded. It is only kept for domains with
+// affinity, where the split of the clients between backends can be uneven
+// however good the hash is, and is 0 for the others.
+func (b *Backend) Answers() uint64 {
+	if b.picks == nil {
+		return 0
+	}
+	return b.picks.Load() * answerSample
 }
 
 // Up reports whether the backend may be answered.
-func (b *Backend) Up() bool { return b.Health == nil || b.Health.Up() }
+func (b *Backend) Up() bool {
+	_, up := b.live()
+	return up
+}
+
+// live reads the pin once and returns whether the backend is drained (takes
+// no part in answers: weight 0 or an operator's drain) and whether it is up.
+// The selection loops call it per backend, so it is kept to one pin load.
+func (b *Backend) live() (drained, up bool) {
+	pin := b.Pin()
+	if b.Weight == 0 || pin == PinDrain {
+		return true, false
+	}
+	return false, pin == PinUp || b.Health == nil || b.Health.Up()
+}
+
+// Pin returns the operator's override of the backend.
+func (b *Backend) Pin() Pin {
+	if b.pin == nil {
+		return PinAuto
+	}
+	return Pin(b.pin.Load())
+}
+
+// HasBackend reports whether any domain lists the address.
+func (s *Snapshot) HasBackend(a netip.Addr) bool {
+	a = a.Unmap()
+	for _, d := range s.Domains {
+		for _, bs := range [2][]Backend{d.V4, d.V6} {
+			for i := range bs {
+				if bs[i].Addr == a {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 // RegionName returns the name of the backend's region, or "".
 func (s *Snapshot) RegionName(id uint16) string { return s.Regions[id] }
@@ -150,12 +205,11 @@ type Client struct {
 //  1. with geo steering, the client's region, then its fallback regions in
 //     order, then all backends;
 //  2. within those, the lowest priority with enough weight up;
-//  3. one backend of it, chosen at random in proportion to weight, or, with
-//     affinity, by weighted rendezvous hashing of the client network, so a
-//     client keeps its backend and a failure only moves that backend's
-//     clients;
-//  4. further eligible backends of that group in ring order, up to
-//     MaxAnswers.
+//  3. without affinity, one backend of it chosen at random in proportion to
+//     weight, then the next ones in list order, up to MaxAnswers.
+//  4. with affinity, the top MaxAnswers backends by weighted rendezvous
+//     hashing of the client network. A client keeps its backend, and a
+//     failure only moves the clients that had the failed one, see pickRank.
 //
 // "Enough weight up" degrades in three passes: first a group needs at least
 // UpShare of its weight up (gdnsd's up_thresh), then any backend up, then,
@@ -219,94 +273,160 @@ type selector struct {
 }
 
 func (s *selector) eligible(b *Backend) bool {
-	return b.Weight > 0 && (s.region == 0 || b.Region == s.region) && (s.all || b.Up())
+	drained, up := b.live()
+	return !drained && (s.region == 0 || b.Region == s.region) && (s.all || up)
 }
 
-// weight is the backend's effective weight: during rampup after it came up
-// it grows linearly from 1 to its configured weight (slow start, Vinyl's
-// shard-director rampup), so a recovered backend is not hit by every
-// client at once.
+// ramp describes how slow start shapes the weights of one priority group.
+// It is only filled in when a backend of the group is ramping, otherwise
+// weights are the configured ones.
 //
-// Weights are scaled by 1024 (fixed point) so even weight 1 can ramp; the
-// ramp works in microseconds so the product cannot overflow (max weight
-// 1e6 x 1024 x 3.6e9 us < 2^64).
-func (s *selector) weight(b *Backend) uint64 {
-	w := uint64(b.Weight) << 10
+// A backend that came up r of the way through rampup (0 < r < 1) gets the
+// share r times the share it would have at full weight, s = w / W, where W is
+// the configured weight of the group's backends that are up. So its share of
+// the answers grows linearly in time, from 0 to s. The backends that are not
+// ramping split what is left, in proportion to their own weights. Scaling the
+// weight by r alone would not do this: a weight 9 backend among a weight 1
+// peer would hold 47% of the answers at r = 0.1, not 9%.
+//
+// When every backend of the group is ramping, nobody is left to take the
+// rest, so the shares follow r x weight. That is the case right after a
+// start, when every backend has just come up.
+type ramp struct {
+	on    bool    // some backend of the group is ramping
+	invUp float64 // 1 / W
+	rest  float64 // share left per unit of weight for backends not ramping
+}
+
+// rampScale turns a share in 0..1 into the integer weight used for picking.
+const rampScale = 1 << 40
+
+// fraction is how far through rampup the backend is, 1 when it is not ramping.
+func (s *selector) fraction(b *Backend) float64 {
 	if s.rampup > 0 && b.Health != nil {
 		if since := b.Health.UpSince(); since > 0 {
 			if el := s.now - since; el >= 0 && el < s.rampup {
-				w = max(1, w*uint64(el/1000)/uint64(s.rampup/1000))
+				return float64(el) / float64(s.rampup)
 			}
 		}
 	}
-	return w
+	return 1
 }
 
-// group scans the priority group starting at i. It returns its end, the
-// up and total configured weight (for up_threshold), and the effective
-// weight of its eligible backends (for picking).
-func (s *selector) group(bs []Backend, i int) (j int, up, total, eff uint64) {
+// weight is the backend's weight for picking, see ramp. Without ramping it
+// is the configured weight scaled by 1024, so both cases are integers.
+func (s *selector) weight(b *Backend, rp *ramp) uint64 {
+	if !rp.on {
+		return uint64(b.Weight) << 10
+	}
+	return s.rampWeight(b, rp)
+}
+
+// rampWeight is weight for a group where some backend is ramping. It is kept
+// apart so that weight stays small enough to be inlined.
+func (s *selector) rampWeight(b *Backend, rp *ramp) uint64 {
+	share := rp.rest
+	if r := s.fraction(b); r < 1 {
+		share = r * rp.invUp
+	}
+	return max(1, uint64(share*float64(b.Weight)*rampScale))
+}
+
+// sumWeights is the total picking weight of the eligible backends of tier,
+// for a group where some backend is ramping. Otherwise the total is the
+// configured weight that is up, scaled by 1024, see total.
+func (s *selector) sumWeights(tier []Backend, rp *ramp) uint64 {
+	var sum uint64
+	for i := range tier {
+		if b := &tier[i]; s.eligible(b) {
+			sum += s.weight(b, rp)
+		}
+	}
+	return sum
+}
+
+// total is the picking weight of a tier whose configured weight up is up.
+func (s *selector) total(tier []Backend, up uint64, rp *ramp) uint64 {
+	if rp.on {
+		return s.sumWeights(tier, rp)
+	}
+	return up << 10
+}
+
+// group scans the priority group starting at i. It returns its end, the up
+// and total configured weight (for up_threshold), and how slow start shapes
+// its weights.
+func (s *selector) group(bs []Backend, i int) (j int, up, total uint64, rp ramp) {
+	var ramping float64 // sum of r x weight over the backends that are ramping
+	var settled uint64  // weight of the backends that are up and not ramping
 	for j = i; j < len(bs) && bs[j].Priority == bs[i].Priority; j++ {
 		b := &bs[j]
-		if b.Weight == 0 || (s.region != 0 && b.Region != s.region) {
+		drained, isUp := b.live()
+		if drained || (s.region != 0 && b.Region != s.region) {
 			continue // drained or out of region: not part of this group
 		}
 		total += uint64(b.Weight)
-		if s.all || b.Up() {
-			up += uint64(b.Weight)
-			eff += s.weight(b)
+		if !s.all && !isUp {
+			continue
+		}
+		up += uint64(b.Weight)
+		if s.rampup > 0 {
+			if r := s.fraction(b); r < 1 {
+				rp.on = true
+				ramping += r * float64(b.Weight)
+				continue
+			}
+			settled += uint64(b.Weight)
 		}
 	}
-	return j, up, total, eff
+	if rp.on {
+		rp.invUp = 1 / float64(up)
+		if settled > 0 {
+			rp.rest = (1 - ramping*rp.invUp) / float64(settled)
+		}
+	}
+	return j, up, total, rp
 }
 
 func (s *selector) pick(bs []Backend, k int, dst []netip.Addr) []netip.Addr {
 	for i := 0; i < len(bs); {
-		j, up, total, eff := s.group(bs, i)
+		j, up, total, rp := s.group(bs, i)
 		if up > 0 && float64(up) >= s.share*float64(total) {
 			// Warmup: a small share of answers goes to the next priority so a
 			// standby site is never cold when it has to take over.
 			if s.warmup > 0 && rand.Float64() < s.warmup {
 				for n := j; n < len(bs); {
-					m, _, _, neff := s.group(bs, n)
-					if neff > 0 {
-						return s.pickTier(bs[n:m], neff, k, dst)
+					m, nup, _, nrp := s.group(bs, n)
+					if nup > 0 {
+						return s.pickTier(bs[n:m], s.total(bs[n:m], nup, &nrp), k, dst, &nrp)
 					}
 					n = m
 				}
 			}
-			return s.pickTier(bs[i:j], eff, k, dst)
+			return s.pickTier(bs[i:j], s.total(bs[i:j], up, &rp), k, dst, &rp)
 		}
 		i = j
 	}
 	return dst
 }
 
-func (s *selector) pickTier(tier []Backend, sum uint64, k int, dst []netip.Addr) []netip.Addr {
-	start := -1
+func (s *selector) pickTier(tier []Backend, sum uint64, k int, dst []netip.Addr, rp *ramp) []netip.Addr {
 	if s.affinity {
-		best := -1.0
-		for i := range tier {
-			if b := &tier[i]; s.eligible(b) {
-				// Weighted rendezvous hashing: score = w / -ln(u), u uniform
-				// in (0,1) from hash(client, backend). Highest score wins.
-				u := (float64(mix(s.key^b.hash)>>11) + 0.5) / (1 << 53)
-				if score := float64(s.weight(b)) / -math.Log(u); score > best {
-					best, start = score, i
-				}
+		return s.pickRank(tier, k, dst, rp)
+	}
+	if sum == 0 {
+		return dst // everything flipped down since pick looked
+	}
+	start := -1
+	r := rand.Uint64N(sum)
+	for i := range tier {
+		if b := &tier[i]; s.eligible(b) {
+			start = i
+			w := s.weight(b, rp)
+			if r < w {
+				break
 			}
-		}
-	} else {
-		r := rand.Uint64N(sum)
-		for i := range tier {
-			if b := &tier[i]; s.eligible(b) {
-				start = i
-				w := s.weight(b)
-				if r < w {
-					break
-				}
-				r -= w
-			}
+			r -= w
 		}
 	}
 	if start < 0 {
@@ -317,6 +437,50 @@ func (s *selector) pickTier(tier []Backend, sum uint64, k int, dst []netip.Addr)
 			dst = append(dst, b.Addr)
 			k--
 		}
+	}
+	return dst
+}
+
+// pickRank appends the k best backends of the tier for this client, best
+// first, by weighted rendezvous hashing: score = w / -ln(u), u uniform in
+// (0,1) from hash(client, backend). The client's whole answer set is the top
+// k by score, not the winner plus its neighbours in the list, so:
+//   - a failure removes one address from a client's set and adds one, and no
+//     surviving address leaves it, so a resolver's cached set stays valid.
+//   - the clients of a failed backend spread over all the others by weight,
+//     for the first answer and for the later ones alike.
+//   - the result does not depend on the order backends are listed in.
+//
+// It keeps the k best in a small sorted array on the stack, O(n) for k = 1
+// and O(n k) at worst, with no allocation.
+func (s *selector) pickRank(tier []Backend, k int, dst []netip.Addr, rp *ramp) []netip.Addr {
+	var top [config.MaxAnswersLimit]scored
+	k = min(k, len(top))
+	if k <= 0 {
+		return dst
+	}
+	n := 0
+	for i := range tier {
+		b := &tier[i]
+		if !s.eligible(b) {
+			continue
+		}
+		c := scored{w: s.weight(b, rp), l: negLn(mix(s.key^b.hash) >> 11), b: b}
+		if n == k && !c.beats(&top[k-1]) { //nolint:gosec // 1 <= k <= len(top), checked above
+			continue
+		}
+		j := min(n, k-1)
+		for ; j > 0 && c.beats(&top[j-1]); j-- {
+			top[j] = top[j-1]
+		}
+		top[j] = c
+		n = min(n+1, k)
+	}
+	for i := range n {
+		dst = append(dst, top[i].b.Addr)
+	}
+	if n > 0 && top[0].b.picks != nil && rand.Uint32()%answerSample == 0 {
+		top[0].b.picks.Add(1)
 	}
 	return dst
 }
@@ -342,6 +506,7 @@ func mix(x uint64) uint64 {
 func (s *Snapshot) Collect(add func(telemetry.Metric)) {
 	var up, down int64
 	var states [3]int64 // healthy, degraded, down
+	var pinned [3]int64 // by Pin
 	for _, d := range s.Domains {
 		var du, dd int64
 		for _, bs := range [2][]Backend{d.V4, d.V6} {
@@ -350,6 +515,9 @@ func (s *Snapshot) Collect(add func(telemetry.Metric)) {
 					du++
 				} else {
 					dd++
+				}
+				if pin := bs[i].Pin(); pin != PinAuto {
+					pinned[pin]++
 				}
 			}
 		}
@@ -364,6 +532,8 @@ func (s *Snapshot) Collect(add func(telemetry.Metric)) {
 		}
 	}
 	attr := func(v string) []telemetry.Attr { return []telemetry.Attr{{Key: "state", Value: v}} }
+	add(telemetry.Metric{Name: "gslb.backends.pinned", Unit: "{backend}", Help: "Backends an operator has pinned, by pin (up, drain).", Kind: telemetry.Gauge,
+		Points: []telemetry.Point{{Attrs: attr("up"), Value: pinned[PinUp]}, {Attrs: attr("drain"), Value: pinned[PinDrain]}}})
 	add(telemetry.Metric{Name: "gslb.backends", Unit: "{backend}", Help: "Backends by health state (a backend in several domains counts once per domain).", Kind: telemetry.Gauge,
 		Points: []telemetry.Point{{Attrs: attr("up"), Value: up}, {Attrs: attr("down"), Value: down}}})
 	add(telemetry.Metric{Name: "gslb.domains", Unit: "{domain}", Help: "Domains by state: healthy (all backends up), degraded (some down), down (none up).", Kind: telemetry.Gauge,
@@ -399,8 +569,9 @@ func targetOf(cfg *config.Config, d *config.Domain, b *config.Backend) (health.T
 		Spec: health.Spec{
 			Type: ch.Type, Path: ch.Path, Host: ch.Host,
 			ExpectLo: ch.ExpectLo, ExpectHi: ch.ExpectHi,
-			Interval: ch.Interval.D(), Timeout: ch.Timeout.D(),
+			Interval: ch.Interval.D(), FastInterval: ch.FastInterval.D(), Timeout: ch.Timeout.D(), ExpectBody: ch.ExpectBody,
 			Rise: ch.Rise, Fall: ch.Fall, TLSSkipVerify: ch.TLSSkipVerify,
+			CusumFail: ch.Cusum.Fail, CusumSucc: ch.Cusum.Succ, CusumH: ch.Cusum.H,
 		},
 	}, true
 }
@@ -408,6 +579,11 @@ func targetOf(cfg *config.Config, d *config.Domain, b *config.Backend) (health.T
 // Build compiles cfg into a Snapshot. statuses must contain every target
 // returned by Targets(cfg).
 func Build(cfg *config.Config, statuses map[health.Target]*health.Status, generation uint64) (*Snapshot, error) {
+	return BuildPinned(cfg, statuses, nil, generation)
+}
+
+// BuildPinned is Build with operator pins. pins may be nil.
+func BuildPinned(cfg *config.Config, statuses map[health.Target]*health.Status, pins *Pins, generation uint64) (*Snapshot, error) {
 	s := &Snapshot{
 		Generation: generation,
 		Loaded:     time.Now(),
@@ -435,6 +611,12 @@ func Build(cfg *config.Config, statuses map[health.Target]*health.Status, genera
 		for j := range dc.Backends {
 			bc := &dc.Backends[j]
 			b := Backend{Addr: bc.IP, Weight: *bc.Weight, Priority: bc.Priority, Region: regionID[bc.Region], hash: addrHash(bc.IP)}
+			if pins != nil {
+				b.pin = pins.Cell(bc.IP.Unmap())
+			}
+			if d.Affinity {
+				b.picks = new(atomic.Uint64)
+			}
 			if t, ok := targetOf(cfg, dc, bc); ok {
 				if b.Health = statuses[t]; b.Health == nil {
 					return nil, fmt.Errorf("domain %s: no health status for %s", dc.Name, t.Addr)
@@ -638,7 +820,7 @@ func buildZone(zc config.Zone) *Zone {
 	for _, v := range []uint32{zc.Serial, zc.Refresh, zc.Retry, zc.Expire, zc.Minimum} {
 		soa = binary.BigEndian.AppendUint32(soa, v)
 	}
-	z := &Zone{Name: zc.Name, TTL: zc.TTL, NegTTL: min(zc.TTL, zc.Minimum), SOA: soa}
+	z := &Zone{Name: zc.Name, TTL: zc.TTL, NegTTL: min(zc.TTL, zc.Minimum), SOA: soa, Serial: zc.Serial}
 	for _, ns := range zc.NS {
 		z.NS = append(z.NS, WireName(ns))
 	}

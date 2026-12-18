@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"runtime"
@@ -16,7 +17,7 @@ import (
 )
 
 // The program runs on hand-built packets with BPF_PROG_TEST_RUN: the real
-// verifier, the real JIT and real maps, no interface needed. Needs CAP_BPF;
+// verifier, the real JIT and real maps, no interface needed. Needs CAP_BPF.
 // `make chaos` provides it, elsewhere these tests skip.
 
 func load(t *testing.T, c Config) *Filter {
@@ -368,13 +369,26 @@ func TestCostPerPacket(t *testing.T) {
 		{"per-network budget: drop", v4.secret, v4.ts, 0, packet("192.0.2.1", 53, query)},
 		{"no cookie, global budget: drop", v4.secret, v4.ts, 1, packet("192.0.2.1", 53, query)},
 		{"client cookie only, global budget: drop", v4.secret, v4.ts, 1, packet("192.0.2.1", 53, cookieQuery(unhex(t, v4.cookie)[:8]))},
+		{"IPv6, per-network budget: drop", v4.secret, v4.ts, 0, packet("2001:db8:1:2::3", 53, query)},
+		{"IPv4, per-network drop, exempt list set", v4.secret, v4.ts, 0, packet("192.0.2.1", 53, query)},
+		{"IPv6, per-network drop, exempt list set", v4.secret, v4.ts, 0, packet("2001:db8:1:2::3", 53, query)},
 		{"valid IPv4 cookie: verify", v4.secret, v4.ts, 1, packet(v4.ip, 53, cookieQuery(unhex(t, v4.cookie)))},
+		{"forged IPv4 cookie (fresh, bad MAC): verify, reject", v4.secret, v4.ts, 1, packet(v4.ip, 53, cookieQuery(forged(unhex(t, v4.cookie))))},
+		{"forged IPv4 cookie, previous secret set: two hashes", v4.secret, v4.ts, 1, packet(v4.ip, 53, cookieQuery(forged(unhex(t, v4.cookie))))},
 		{"valid IPv6 cookie: verify", v6.secret, v6.ts, 1, packet(v6.ip, 53, cookieQuery(unhex(t, v6.cookie)))},
 	} {
 		f := cookieFilter(t, tc.secret, tc.ts, time.Minute, func(c *Config) {
 			c.UnverifiedPerCPU = tc.uv
-			if tc.name == "per-network budget: drop" {
+			if strings.Contains(tc.name, "per-network") {
 				c.QueriesPerSecond = 1
+			}
+			if strings.Contains(tc.name, "previous secret") {
+				c.HasPrev = true
+				c.PrevSecret = c.Secret
+				c.PrevSecret[0] ^= 1
+			}
+			if strings.Contains(tc.name, "exempt list set") {
+				c.Exempt = []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("2001:db8:ffff::/48")}
 			}
 		})
 		d, _, err := f.Cost(tc.pkt, 1_000_000)
@@ -385,5 +399,186 @@ func TestCostPerPacket(t *testing.T) {
 		if d > 5*time.Microsecond {
 			t.Errorf("%s: %v per packet", tc.name, d)
 		}
+	}
+}
+
+// forged keeps a cookie well formed (version, fresh timestamp) and ruins
+// its MAC, so the program pays for the hash and then rejects it.
+func forged(c []byte) []byte {
+	out := append([]byte(nil), c...)
+	out[len(out)-1] ^= 0xff
+	return out
+}
+
+// flipBit toggles bit n (0 is the most significant) of an address.
+func flipBit(a netip.Addr, n int) netip.Addr {
+	b := a.AsSlice()
+	b[n/8] ^= 0x80 >> (n % 8)
+	out, _ := netip.AddrFromSlice(b)
+	return out
+}
+
+// TestPrefixMasks sweeps the prefix lengths of both families, including
+// the ones that cross the program's two 64-bit IPv6 halves (/60, /64, /65,
+// /96) and a partial byte (/20, /60). An address that differs from the
+// source only in the first bit outside the prefix shares its budget; one
+// that differs in the last bit inside the prefix has its own.
+func TestPrefixMasks(t *testing.T) {
+	for _, tc := range []struct {
+		base string
+		bits []int
+	}{
+		{"192.0.2.77", []int{8, 16, 20, 24, 31, 32}},
+		{"2001:db8:abcd:ef01:2345:6789:abcd:ef01", []int{16, 32, 48, 56, 60, 64, 65, 96, 127, 128}},
+	} {
+		base := netip.MustParseAddr(tc.base)
+		for _, bits := range tc.bits {
+			t.Run(fmt.Sprintf("v%d/%d", map[bool]int{true: 4, false: 6}[base.Is4()], bits), func(t *testing.T) {
+				c := Config{V4Bits: 24, V6Bits: 56}
+				if base.Is4() {
+					c.V4Bits = bits
+				} else {
+					c.V6Bits = bits
+				}
+				f := load(t, c)
+				if p, d := verdicts(t, f, packet(base.String(), 53, query), 60); p != 11 || d != 49 {
+					t.Fatalf("source: pass %d drop %d, want 11/49", p, d)
+				}
+				if bits < base.BitLen() {
+					same := flipBit(base, bits) // first bit outside the prefix
+					if p, _ := verdicts(t, f, packet(same.String(), 53, query), 5); p != 0 {
+						t.Fatalf("%s differs only outside the /%d: it must share the budget, %d passed", same, bits, p)
+					}
+				}
+				other := flipBit(base, bits-1) // last bit inside the prefix
+				if p, _ := verdicts(t, f, packet(other.String(), 53, query), 5); p != 5 {
+					t.Fatalf("%s differs inside the /%d: it needs its own budget, %d/5 passed", other, bits, p)
+				}
+			})
+		}
+	}
+}
+
+// TestPreviousSecret: during a rotation (RFC 9018 section 5) a cookie made
+// with the previous secret must still prove its source, or every client
+// becomes unproven at once and meets the global budget together. Without a
+// previous secret configured it must not.
+func TestPreviousSecret(t *testing.T) {
+	v := vectors[0] // made with secret e5e9...
+	const other = "00112233445566778899aabbccddeeff"
+	for _, tc := range []struct {
+		name     string
+		cur, old string
+		hasPrev  bool
+		want     bool
+	}{
+		{"current secret", v.secret, other, true, true},
+		{"previous secret during rotation", other, v.secret, true, true},
+		{"previous secret, no rotation configured", other, v.secret, false, false},
+		{"neither secret", other, "ffeeddccbbaa99887766554433221100", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := cookieFilter(t, tc.cur, v.ts, time.Minute, func(c *Config) {
+				copy(c.PrevSecret[:], unhex(t, tc.old))
+				c.HasPrev = tc.hasPrev
+			})
+			if r, err := f.Run(packet(v.ip, 53, cookieQuery(unhex(t, v.cookie)))); err != nil || r != XDPPass {
+				t.Fatalf("verdict %d (%v)", r, err)
+			}
+			if got := f.Stats()[StatPassCookie] == 1; got != tc.want {
+				t.Fatalf("accepted as proof: %v, want %v (%v)", got, tc.want, f.Stats())
+			}
+		})
+	}
+}
+
+// TestL3VersionCheck: on an interface without a link-layer header the first
+// nibble says which IP version follows. Anything but 4 and 6 is not ours to
+// police, and must not consume a budget or be counted.
+func TestL3VersionCheck(t *testing.T) {
+	f := load(t, Config{L3: true})
+	for _, ver := range []byte{0, 1, 5, 7, 15} {
+		pkt := packet("192.0.2.1", 53, query)[14:]
+		pkt[0] = ver<<4 | pkt[0]&0x0f
+		for range 30 {
+			if v, err := f.Run(pkt); err != nil || v != XDPPass {
+				t.Fatalf("version %d: verdict %d (%v), want pass", ver, v, err)
+			}
+		}
+	}
+	if st := f.Stats(); st != [len(st)]uint64{} {
+		t.Fatalf("a non-IP packet was counted or limited: %v", st)
+	}
+}
+
+// TestShortFirstBuffer: with xdp.frags a driver hands the program only the
+// first buffer, so the DNS header may be cut off by the buffer, not by the
+// packet. The UDP length decides whether it is a runt; a short first buffer
+// alone must never drop (the pre-change program did, a latent bug for
+// jumbo-MTU drivers). A genuinely short UDP length still drops.
+func TestShortFirstBuffer(t *testing.T) {
+	f := load(t, Config{QueriesPerSecond: 1e6})
+	full := packet("192.0.2.1", 53, query)
+	cut := append([]byte(nil), full[:14+20+8+4]...) // headers and 4 bytes of the DNS header
+	binary.BigEndian.PutUint16(cut[14+20+4:], 8+40) // UDP length: a 40-byte message exists
+	if v, err := f.Run(cut); err != nil {
+		t.Skipf("kernel refuses a %d-byte test packet: %v", len(cut), err)
+	} else if v != XDPPass {
+		t.Fatalf("first buffer cut inside a 40-byte message: verdict %d, want pass", v)
+	}
+	if st := f.Stats(); st[StatDropInvalid] != 0 {
+		t.Fatalf("dropped as invalid: %v", st)
+	}
+	runt := append([]byte(nil), full...)
+	binary.BigEndian.PutUint16(runt[14+20+4:], 8+11) // UDP length: 11 bytes, not a DNS header
+	if v, err := f.Run(runt); err != nil || v != XDPDrop {
+		t.Fatalf("UDP length of 11: verdict %d (%v), want drop", v, err)
+	}
+}
+
+// cookieQueryName is cookieQuery for an arbitrary question name (wire form).
+func cookieQueryName(name, cookie []byte) []byte {
+	m := []byte{0xab, 0xcd, 0x00, 0x00, 0, 1, 0, 0, 0, 0, 0, 1}
+	m = append(m, name...)
+	m = append(m, 0, 1, 0, 1)
+	m = append(m, 0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0)
+	m = binary.BigEndian.AppendUint16(m, uint16(4+len(cookie)))
+	m = append(m, 0, 10)
+	m = binary.BigEndian.AppendUint16(m, uint16(len(cookie)))
+	return append(m, cookie...)
+}
+
+// TestQuestionNameBound: a question name is at most 255 bytes (RFC 1035
+// section 2.3.4). A longer one is malformed however valid its cookie looks:
+// it must not count as proof, and the label walk must stop early instead of
+// spending its full 128 iterations on a crafted packet.
+func TestQuestionNameBound(t *testing.T) {
+	v := vectors[0]
+	ck := unhex(t, v.cookie)
+	long := func(labels int) []byte { // labels x (1 length byte + 4)
+		var n []byte
+		for range labels {
+			n = append(n, 4, 'a', 'b', 'c', 'd')
+		}
+		return append(n, 0)
+	}
+	for _, tc := range []struct {
+		name   string
+		labels int
+		proof  bool
+	}{
+		{"a 251-byte name is legal", 50, true}, // 50*5+1 = 251
+		{"a 256-byte name is not", 51, false},  // 51*5+1 = 256
+		{"a 600-byte name is not", 120, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := cookieFilter(t, v.secret, v.ts, time.Minute, nil)
+			if r, err := f.Run(packet(v.ip, 53, cookieQueryName(long(tc.labels), ck))); err != nil || r != XDPPass {
+				t.Fatalf("verdict %d (%v)", r, err)
+			}
+			if got := f.Stats()[StatPassCookie] == 1; got != tc.proof {
+				t.Fatalf("accepted as proof: %v, want %v", got, tc.proof)
+			}
+		})
 	}
 }

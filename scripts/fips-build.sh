@@ -11,7 +11,10 @@ out=$1
 shift
 here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 id=$(tr -d '[:space:]' < "$here/fips-module")
-CGO_ENABLED=0 GOFIPS140=v1.0.0 go build -o "$out" "$@"
+# v1 is the amd64 baseline (no AVX). The compiler does not vectorize the
+# query path, and one binary has to run on hosts without AVX-512.
+# Ignored when GOARCH is not amd64.
+CGO_ENABLED=0 GOFIPS140=v1.0.0 GOAMD64=v1 go build -o "$out" "$@"
 got=$(go version -m "$out" | grep 'GOFIPS140=' || true)
 printf '%s\n' "$got"
 case "$got" in

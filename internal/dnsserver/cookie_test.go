@@ -76,6 +76,15 @@ func TestRFC9018Vectors(t *testing.T) {
 	if ok, _ := validCookie(&old, req[:8], req[8:], netip.MustParseAddr("2001:db8:220:1:59de:d0f4:8769:82b8"), 1559741961); !ok {
 		t.Fatal("A.4 request cookie rejected under the old secret")
 	}
+	// RFC 9018 §5: during rollover the previous secret still validates,
+	// and the client is told to renew so the next cookie uses the current one.
+	ip := netip.MustParseAddr("2001:db8:220:1:59de:d0f4:8769:82b8")
+	if ok, renew := validCookieAny(&s1, &old, true, req[:8], req[8:], ip, 1559741961); !ok || !renew {
+		t.Fatalf("previous secret: valid=%v renew=%v", ok, renew)
+	}
+	if ok, _ := validCookieAny(&s1, nil, false, req[:8], req[8:], ip, 1559741961); ok {
+		t.Fatal("previous secret accepted when no rollover is configured")
+	}
 }
 
 func TestCookieValidity(t *testing.T) {

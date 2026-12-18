@@ -15,12 +15,14 @@ import (
 	"runtime/debug"
 	"sort"
 	"strconv"
+	"strings"
+	"time"
 
-	"cng-gslb/internal/config"
-	"cng-gslb/internal/dnsserver"
-	"cng-gslb/internal/state"
-	"cng-gslb/internal/telemetry"
-	"cng-gslb/internal/xdpfilter"
+	"github.com/BulzN/gslbd/internal/config"
+	"github.com/BulzN/gslbd/internal/dnsserver"
+	"github.com/BulzN/gslbd/internal/state"
+	"github.com/BulzN/gslbd/internal/telemetry"
+	"github.com/BulzN/gslbd/internal/xdpfilter"
 )
 
 // resource is the OpenTelemetry resource of this process.
@@ -94,16 +96,25 @@ func queryOnce(ctx context.Context, to netip.AddrPort, name []byte) error {
 	return nil
 }
 
-// xdpConfig maps the configuration onto the XDP filter's settings. secret
-// is the cookie secret the DNS server runs with, so the kernel accepts
-// exactly the cookies gslbd issues.
-func xdpConfig(cfg *config.Config, secret *[16]byte) xdpfilter.Config {
+// cookieSecrets are the secrets the DNS server runs with. They are fixed at
+// start (a rotation takes effect on restart or upgrade), and the kernel
+// filter is given these same values, never the reloaded configuration's, so
+// the two always agree on which cookies are valid.
+type cookieSecrets struct {
+	cur, prev [16]byte
+	hasPrev   bool
+}
+
+// xdpConfig maps the configuration onto the XDP filter's settings, with the
+// cookie secrets the DNS server runs with, so the kernel accepts exactly the
+// cookies gslbd issues (and, during a rotation, the previous ones too).
+func xdpConfig(cfg *config.Config, sec *cookieSecrets) xdpfilter.Config {
 	ports, _ := cfg.DNSPorts() // validated at load
 	x := cfg.XDP
 	return xdpfilter.Config{
 		Interface: x.Interface, Mode: x.Mode, QueriesPerSecond: x.QueriesPerSecond, Burst: x.Burst.D(),
 		V4Bits: x.IPv4Prefix, V6Bits: x.IPv6Prefix, Entries: x.TableSize, Exempt: x.ExemptPrefixes, Ports: ports,
-		Cookies: true, Secret: *secret, UnverifiedPerCPU: x.UnverifiedPerCPU,
+		Cookies: true, Secret: sec.cur, PrevSecret: sec.prev, HasPrev: sec.hasPrev, UnverifiedPerCPU: x.UnverifiedPerCPU,
 	}
 }
 
@@ -122,8 +133,11 @@ func cookieSecret(s string, dst *[16]byte) error {
 	return nil
 }
 
-// printCheckMath shows, per health check, what its parameters mean in
-// time and in false alarms, assuming 1% independent probe loss.
+// printCheckMath shows, per health check, what its parameters mean in time
+// and in false alarms. The first line assumes 1% of the probes of a healthy
+// backend are lost, each on its own. The next ones drop that assumption: the
+// same loss in bursts, which is how it really comes, and a backend that is
+// neither healthy nor dead.
 func printCheckMath(w io.Writer, cfg *config.Config) {
 	names := make([]string, 0, len(cfg.Checks))
 	for n := range cfg.Checks {
@@ -144,5 +158,26 @@ func printCheckMath(w io.Writer, cfg *config.Config) {
 		m := ch.Math(p)
 		fmt.Fprintf(w, "check %s: dead backend down within %v (T_D); recovered backend up within %v; with %.0f%% probe loss a healthy backend is falsely marked down with p=%.2g per probe, on average once every %v (T_MR), for %v (T_M)\n",
 			n, m.DetectWorst, m.RecoverWorst, p*100, m.FalseDownProb, m.FalseDownMTBF.Round(1e9), m.MistakeTime.Round(1e6))
+		var rows []string
+		for _, r := range ch.Bursts(p, 3, 10)[1:] {
+			rows = append(rows, fmt.Sprintf("bursts of %.0f probes every %v, down for %v each", r.Burst, r.Between.Round(time.Second), r.Lasts.Round(time.Second)))
+		}
+		fmt.Fprintf(w, "check %s: the same %.0f%% loss in bursts, a pause or a route flap that outlasts one probe, marks a healthy backend down far more often than the line above says: %s\n",
+			n, p*100, strings.Join(rows, ", "))
+		rows = rows[:0]
+		for _, r := range ch.Gray(0.25, 0.5) {
+			rows = append(rows, fmt.Sprintf("losing %.0f%% of its probes it is marked down after %v and is served %.0f%% of the time", r.Loss*100, r.Found.Round(time.Second), r.Served*100))
+		}
+		fmt.Fprintf(w, "check %s (%s detector): a backend that is neither healthy nor dead: %s\n", n, ch.Detector, strings.Join(rows, "; "))
+	}
+	for i := range cfg.Domains {
+		d := &cfg.Domains[i]
+		if gone, back, ok := cfg.ClientVisible(d, p); ok {
+			fmt.Fprintf(w, "domain %s: clients can still be sent to a dead backend for up to %v (detection plus ttl %ds), and a recovered one reaches its full share after up to %v (recovery plus rampup plus ttl)\n",
+				d.Name, gone.Round(time.Millisecond), d.TTL, back.Round(time.Millisecond))
+		}
+	}
+	for _, a := range cfg.Advice() {
+		fmt.Fprintf(w, "WARNING: %s\n", a)
 	}
 }

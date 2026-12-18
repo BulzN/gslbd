@@ -4,15 +4,15 @@ listen:
   admin: "127.0.0.1:9353"   # /metrics, /readyz, /api/v1/status, /debug/pprof
 
 dns:
-  max_udp_size: 1232        # DNS flag day 2020 / RFC 9715 (max 1400); larger answers fall back to TCP
+  max_udp_size: 1232        # DNS flag day 2020 / RFC 9715 (max 1400). Larger answers fall back to TCP
   max_tcp_conns_per_source: 25  # RFC 9210 4.5
-  nsid: ""                  # RFC 5001 identifier for anycast debugging; empty: never sent
+  nsid: ""                  # RFC 5001 identifier for anycast debugging. Empty: never sent
   # RFC 9018 cookie secret (32 hex digits). Set the same value on every
-  # anycast instance; empty draws a random one per process.
+  # anycast instance. Empty draws a random one per process.
   cookie_secret: ""
   shed_after: 1s            # drop queries that waited longer in the kernel buffer (Linux)
 
-# Response Rate Limiting (BIND's RRL; ICANN SSAC SAC065): identical
+# Response Rate Limiting (BIND's RRL. ICANN SSAC SAC065): identical
 # responses to one client /24 (/56) are limited so gslbd cannot be used to
 # reflect traffic at a spoofed victim. TCP and valid-cookie clients are
 # exempt. Real resolvers cache, so they stay far below this.
@@ -21,18 +21,28 @@ rate_limit:
   window: 15s
   slip: 2                   # every 2nd limited response is TC=1 (send the client to TCP)
 
-# XDP pre-filter (Linux, CAP_BPF + CAP_NET_ADMIN; edge DNS nodes, not
+# XDP pre-filter (Linux, CAP_BPF + CAP_NET_ADMIN. Edge DNS nodes, not
 # restricted Kubernetes pods): a per-source-network query budget enforced in
 # the network driver, so a flood from a few networks never reaches gslbd.
 xdp:
-  interface: ""             # e.g. eth0; empty: off
-  mode: auto                # native needs driver support; generic works anywhere
-  queries_per_second: 1000  # per /24 (/56); resolvers that cache stay far below
+  interface: ""             # e.g. eth0. Empty: off
+  mode: auto                # native needs driver support. Generic works anywhere
+  queries_per_second: 1000  # per /24 (/56). Resolvers that cache stay far below
+  burst: 1s                 # how far over that rate one network may run at first
+  ipv4_prefix: 24           # network size: 8 to 32
+  ipv6_prefix: 56           # network size: 16 to 128
+  table_size: 262144        # networks tracked: twice the ones active at once.
+                            # At the limit the oldest is evicted, and an evicted
+                            # network starts over with a full burst (docs/xdp.md)
+  # Rate per CPU for queries with no valid DNS cookie, 0: no cap. The total is
+  # this times the receive queues that carry traffic: total / queues, if even.
+  unverified_queries_per_second_per_cpu: 0
   exempt: []                # big resolver farms you know, monitoring
 
 lifecycle:
   shutdown_delay: 0s        # Kubernetes: 5s, so endpoints drain before sockets close
   watch_interval: 0s        # Kubernetes: 10s, to pick up ConfigMap updates
+  # pins_file: /var/lib/gslbd/pins.json   # keep operator pins across restarts
 
 health:
   # Size with Little's law: worst-case probes in flight = sum over targets of
@@ -40,7 +50,7 @@ health:
   max_in_flight: 256
 
 telemetry:
-  # OTLP/HTTP (JSON) push to an OpenTelemetry Collector; metrics are also on
+  # OTLP/HTTP (JSON) push to an OpenTelemetry Collector. Metrics are also on
   # the admin port in Prometheus text. Logs go to stderr as OTel log records.
   otlp_endpoint: ""         # e.g. http://localhost:4318
   export_interval: 10s
@@ -59,6 +69,11 @@ checks:
     timeout: 1s
     rise: 2                 # consecutive passes to come up
     fall: 3                 # consecutive failures to go down
+    # detector: cusum       # also takes out a backend that loses part of its probes
+    #                       # (healthy_loss 0.01, failed_loss 0.25, false_down_every 24h, rise 9).
+    #                       # fall does not apply to it. gslbd -check shows what it means.
+    # fast_interval: 500ms  # probe gap while a backend is changing state
+    # expect_body: ok       # text the first 4 KiB of the body must contain
 
 # Client network -> region. Clients come from EDNS Client Subnet when the
 # resolver sends it, else the resolver address. Longest prefix wins.
@@ -83,7 +98,7 @@ domains:
       - {addr: 198.51.100.10, port: 8080, region: us}
 
   # Active/standby: priority 0 serves while any of it is healthy. warmup
-  # keeps the standby warm with 2% of answers; rampup brings a recovered
+  # keeps the standby warm with 2% of answers. Rampup brings a recovered
   # backend back over 30s instead of all at once.
   - name: db.gslb.example.com
     ttl: 10

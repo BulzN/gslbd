@@ -6,7 +6,7 @@
 # 1. Runs the XDP unit tests (BPF_PROG_TEST_RUN) on the host's kernel and
 #    CPU, including the per-packet cost of each path.
 # 2. Attaches gslbd's filter to the interface in native (driver) mode,
-#    policing only UDP port 15353, which nothing else uses, and checks that
+#    policing only one UDP port (the first free one from 15353), and checks that
 #    the kernel reports a driver-mode attachment.
 # 3. Sends a paced stream (3000 packets/s for 5 s, ~2 Mbit/s) from this
 #    machine to that port and checks that the filter passed exactly its
@@ -17,11 +17,11 @@
 # Safety: gslbd holds the XDP attachment through a BPF link, which the
 # kernel releases when the process exits, and gslbd runs under `timeout`,
 # so the filter is gone after at most 150 s even if this script or the SSH
-# session dies. Only UDP to port 15353 is ever dropped.
+# session dies. Only UDP to that one port is ever dropped.
 set -eu
 host=$1
 iface=${2:-eth0}
-port=15353
+port=${XDP_TEST_PORT:-}
 dir=/root/gslbd-xdp-test
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -32,6 +32,13 @@ CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -trimpath -o "$tmp/gslbd" ./cmd
 CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go test -c -o "$tmp/xdpfilter.test" ./internal/xdpfilter
 go build -o "$tmp/xdpprobe" ./scripts/xdpprobe
 
+# The first UDP and TCP port from 15353 that nothing on the host is using:
+# a shared host may already run a DNS service there.
+if [ -z "$port" ]; then
+	port=$(ssh "$host" 'for p in $(seq 15353 15453); do ss -Htuln | grep -q ":$p " || { echo $p; break; }; done')
+fi
+[ -n "$port" ] || { echo "no free port on $host"; exit 1; }
+echo "test port: $port"
 addr=$(ssh "$host" "ip -4 -o addr show dev $iface" | awk '{print $4}' | cut -d/ -f1 | head -1)
 cat > "$tmp/gslb.yaml" <<EOF
 listen: {dns: ["$addr:$port"], admin: "127.0.0.1:18053"}
@@ -49,6 +56,11 @@ ssh "$host" "cd $dir && ./xdpfilter.test -test.v -test.count=1 2>&1 | grep -E '^
 
 echo "== native attach"
 ssh "$host" "cd $dir && (timeout 150 ./gslbd -config gslb.yaml > gslbd.log 2>&1 &) && for i in \$(seq 50); do curl -sf http://127.0.0.1:18053/readyz >/dev/null && break; sleep 0.2; done"
+if ! ssh "$host" "curl -sf http://127.0.0.1:18053/readyz >/dev/null"; then
+	echo "FAIL: gslbd did not come up; its log:"
+	ssh "$host" "tail -c 1500 $dir/gslbd.log; rm -rf $dir"
+	exit 1
+fi
 ssh "$host" "ip -d link show $iface | grep -oE 'prog/xdp[a-z]* id [0-9]+|xdpgeneric|xdp '; grep -o '\"xdp pre-filter attached.*' $dir/gslbd.log | head -1 | cut -c1-300"
 if ssh "$host" "ip -d link show $iface" | grep -q xdpgeneric; then echo "FAIL: generic mode"; exit 1; fi
 

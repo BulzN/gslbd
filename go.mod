@@ -1,4 +1,4 @@
-module cng-gslb
+module github.com/BulzN/gslbd
 
 go 1.27
 

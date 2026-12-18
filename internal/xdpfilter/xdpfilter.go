@@ -12,7 +12,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 
-	"cng-gslb/internal/telemetry"
+	"github.com/BulzN/gslbd/internal/telemetry"
 )
 
 // Config of the filter. Ports are the DNS ports to police (at most 4).
@@ -30,6 +30,11 @@ type Config struct {
 	// itself uses (RFC 9018).
 	Cookies bool
 	Secret  [16]byte
+	// PrevSecret is also accepted while set (HasPrev), so a secret rotation
+	// does not turn every client's cookie into an unproven query at once
+	// (RFC 9018 section 5). It costs a second SipHash only on a miss.
+	PrevSecret [16]byte
+	HasPrev    bool
 	// UnverifiedPerCPU is the budget, per receiving CPU, for queries
 	// without a valid server cookie; 0: none.
 	UnverifiedPerCPU float64
@@ -38,6 +43,10 @@ type Config struct {
 	L3 bool
 	// WallClock replaces time.Now for cookie timestamps (tests).
 	WallClock func() time.Time
+
+	// noFrags loads the program without the multi-buffer flag. Attach sets
+	// it for itself when a driver refuses the fragment-aware program.
+	noFrags bool
 }
 
 // Filter is a loaded (and, after Attach, attached) XDP program.
@@ -67,6 +76,9 @@ func Load(c Config) (*Filter, error) {
 	}
 	f := &Filter{exempt: map[netip.Prefix]bool{}, stop: make(chan struct{}), done: make(chan struct{})}
 	prog := spec.Programs["dns_filter"]
+	if c.noFrags {
+		prog.Flags &^= xdpHasFrags
+	}
 	f.frags = prog.Flags&xdpHasFrags != 0
 	err = spec.LoadAndAssign(&f.objs, nil)
 	if err != nil && f.frags {
@@ -110,6 +122,13 @@ func (f *Filter) keepClock() {
 
 // Update applies new limits and exempt networks to the running program;
 // nothing is detached or reloaded.
+//
+// The program reads the settings struct while this writes it, and a map
+// update is not atomic over the whole struct. A reader can therefore see a
+// mix of old and new fields for the few nanoseconds of one update. The
+// fields that matter, the cookie keys, fail closed: a half-written key makes
+// a cookie look unproven, and the query meets the global budget instead of
+// passing as proven. No update makes the program more permissive by tearing.
 func (f *Filter) Update(c Config) error {
 	if len(c.Ports) == 0 || len(c.Ports) > 4 {
 		return errors.New("xdp: 1 to 4 DNS ports")
@@ -156,12 +175,18 @@ func wall(c Config) time.Time {
 func (f *Filter) putSettings(c Config) error {
 	s := filterSettings{
 		PeriodNs:     uint64(float64(time.Second) / c.QueriesPerSecond),
-		BurstNs:      uint64(c.Burst),      //nolint:gosec // positive, validated
-		UvBurstNs:    uint64(c.Burst),      //nolint:gosec // positive, validated
-		V6Bytes:      uint32(c.V6Bits / 8), //nolint:gosec // <= 16
+		BurstNs:      uint64(c.Burst), //nolint:gosec // positive, validated
+		UvBurstNs:    uint64(c.Burst), //nolint:gosec // positive, validated
 		WallOffsetNs: wall(c).UnixNano() - monotonicNow(),
-		Secret:       c.Secret,
+		K0:           binary.LittleEndian.Uint64(c.Secret[0:8]),
+		K1:           binary.LittleEndian.Uint64(c.Secret[8:16]),
 	}
+	if c.HasPrev {
+		s.HasPrev = 1
+		s.Pk0 = binary.LittleEndian.Uint64(c.PrevSecret[0:8])
+		s.Pk1 = binary.LittleEndian.Uint64(c.PrevSecret[8:16])
+	}
+
 	if c.UnverifiedPerCPU > 0 {
 		s.UvPeriodNs = uint64(float64(time.Second) / c.UnverifiedPerCPU)
 	}
@@ -171,9 +196,12 @@ func (f *Filter) putSettings(c Config) error {
 	if c.L3 {
 		s.L3 = 1
 	}
-	if r := c.V6Bits % 8; r != 0 {
-		s.V6Tail = byte(0xff << (8 - r))
-	}
+	// The IPv6 prefix as two 64-bit masks, in memory (network) order, so the
+	// program masks an address with two loads and two ANDs.
+	var m6 [16]byte
+	copy(m6[:], net.CIDRMask(c.V6Bits, 128))
+	s.V6MaskHi = binary.NativeEndian.Uint64(m6[0:8])
+	s.V6MaskLo = binary.NativeEndian.Uint64(m6[8:16])
 	m4 := net.CIDRMask(c.V4Bits, 32)
 	s.V4Mask = binary.NativeEndian.Uint32(m4) // compared with the raw network-order address
 	for i, p := range c.Ports {

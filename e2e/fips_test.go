@@ -24,7 +24,7 @@ func TestFIPS(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "gslbd-fips")
 	root := moduleRoot(t)
-	build := exec.Command("sh", filepath.Join(root, "scripts/fips-build.sh"), bin, "-trimpath", "cng-gslb/cmd/gslbd")
+	build := exec.Command("sh", filepath.Join(root, "scripts/fips-build.sh"), bin, "-trimpath", "github.com/BulzN/gslbd/cmd/gslbd")
 	build.Dir = root
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v: %s", err, out)

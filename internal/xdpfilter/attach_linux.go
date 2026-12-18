@@ -1,6 +1,7 @@
 package xdpfilter
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -29,10 +30,6 @@ func Attach(c Config) (*Filter, error) {
 		return nil, err
 	}
 	c.L3 = l3Interface(c.Interface)
-	f, err := Load(c)
-	if err != nil {
-		return nil, err
-	}
 	var flags link.XDPAttachFlags
 	switch c.Mode {
 	case "native":
@@ -40,9 +37,37 @@ func Attach(c Config) (*Filter, error) {
 	case "generic":
 		flags = link.XDPGenericMode
 	}
-	if f.link, err = link.AttachXDP(link.XDPOptions{Program: f.objs.DnsFilter, Interface: iface.Index, Flags: flags}); err != nil {
+	f, err := Load(c)
+	if err != nil {
+		return nil, err
+	}
+	first := f.attach(iface.Index, flags)
+	if first == nil {
+		return f, nil
+	}
+	if !f.frags {
 		_ = f.Close()
-		return nil, fmt.Errorf("attach XDP to %s (needs CAP_NET_ADMIN): %w", c.Interface, err)
+		return nil, fmt.Errorf("attach XDP to %s (needs CAP_NET_ADMIN): %w", c.Interface, first)
+	}
+	// The fragment-aware program is refused by a driver without XDP
+	// multi-buffer support. Most drivers took it only in 5.18+ and some
+	// still lack it, and nobody asked for the flag, so retry once without
+	// it. A non-frags program is accepted on the same interface as long as
+	// the MTU fits one buffer; at jumbo MTU the kernel then refuses it, with
+	// an error that says so, and that error is what the operator needs.
+	_ = f.Close()
+	c.noFrags = true
+	if f, err = Load(c); err != nil {
+		return nil, errors.Join(first, err)
+	}
+	if err := f.attach(iface.Index, flags); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("attach XDP to %s (needs CAP_NET_ADMIN; with the fragment-aware program: %w): %w", c.Interface, first, err)
 	}
 	return f, nil
+}
+
+func (f *Filter) attach(ifindex int, flags link.XDPAttachFlags) (err error) {
+	f.link, err = link.AttachXDP(link.XDPOptions{Program: f.objs.DnsFilter, Interface: ifindex, Flags: flags})
+	return err
 }

@@ -2,8 +2,9 @@
 // started as a process, configured by file, driven over real UDP/TCP
 // sockets, real HTTP health checks and real signals.
 //
-// Linux only (production target; 127.0.0.0/8 gives many backend addresses).
-// On macOS run `make e2e`, which runs it in Docker.
+// The suite runs on Linux, which is the production target. The loopback
+// range 127.0.0.0/8 gives each backend its own address. On macOS, run
+// `make e2e`, which runs the suite in Docker.
 package e2e
 
 import (
@@ -48,7 +49,7 @@ func TestMain(m *testing.M) {
 	if os.Getenv("E2E_NORACE") == "" {
 		args = append(args, "-race") // races in the real binary under real traffic fail the run
 	}
-	build := exec.Command("go", append(args, "cng-gslb/cmd/gslbd")...)
+	build := exec.Command("go", append(args, "github.com/BulzN/gslbd/cmd/gslbd")...)
 	build.Stdout, build.Stderr = os.Stderr, os.Stderr
 	if err := build.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "e2e: build gslbd:", err)
@@ -237,10 +238,14 @@ type statusDoc struct {
 	Domains    []struct {
 		Name     string `json:"name"`
 		Backends []struct {
-			Addr   string `json:"addr"`
-			Up     bool   `json:"up"`
-			Region string `json:"region"`
-			Health *struct {
+			Addr        string  `json:"addr"`
+			Up          bool    `json:"up"`
+			Pin         string  `json:"pin"`
+			Answers     uint64  `json:"answers"`
+			AnswerShare float64 `json:"answer_share"`
+			WeightShare float64 `json:"weight_share"`
+			Region      string  `json:"region"`
+			Health      *struct {
 				Error string `json:"error"`
 			} `json:"health"`
 		} `json:"backends"`
@@ -395,6 +400,7 @@ type backend struct {
 	Port  int
 	code  atomic.Int32
 	delay atomic.Int64 // response delay, ns
+	body  atomic.Value // string written after the status; "" when unset
 	srv   *http.Server
 	ln    net.Listener
 }
@@ -411,6 +417,9 @@ func newBackend(t *testing.T, ip string) *backend {
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			time.Sleep(time.Duration(b.delay.Load()))
 			w.WriteHeader(int(b.code.Load()))
+			if s, _ := b.body.Load().(string); s != "" {
+				_, _ = io.WriteString(w, s)
+			}
 		}),
 		ReadHeaderTimeout: time.Second,
 	}
@@ -421,6 +430,9 @@ func newBackend(t *testing.T, ip string) *backend {
 
 func (b *backend) setStatus(code int) { b.code.Store(int32(code)) } //nolint:gosec // HTTP status codes fit
 
+// setBody sets the response body of every later answer.
+func (b *backend) setBody(s string) { b.body.Store(s) }
+
 // kill closes the listener: probes now get connection refused.
 func (b *backend) kill() { _ = b.srv.Close() }
 
@@ -429,7 +441,7 @@ func (b *backend) yaml(extra string) string {
 	if extra != "" {
 		extra = ", " + extra
 	}
-	return fmt.Sprintf("{addr: %s, port: %d%s}", b.IP, b.Port, extra)
+	return fmt.Sprintf("{addr: %q, port: %d%s}", b.IP, b.Port, extra)
 }
 
 // fastCheck is a health check that converges in a few hundred milliseconds.

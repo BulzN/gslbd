@@ -78,7 +78,7 @@ spec:
             - {name: dns-tcp, containerPort: 5353, protocol: TCP}
             - {name: admin, containerPort: 9353, protocol: TCP}
           # No CPU limit: CFS throttling adds tail latency to a DNS server.
-          # GOMAXPROCS follows the cgroup quota if one is set (Go >= 1.25);
+          # GOMAXPROCS follows the cgroup quota if one is set (Go >= 1.25).
           # GOMEMLIMIT is derived from the memory limit by gslbd.
           resources:
             requests: {cpu: 250m, memory: 64Mi}
@@ -127,7 +127,7 @@ spec:
   selector:
     matchLabels: {app.kubernetes.io/name: gslbd}
 ---
-# DNS is open; the admin port only to pods labelled as monitoring.
+# DNS is open. The admin port only to pods labelled as monitoring.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -165,3 +165,83 @@ domains:
 	})
 	d.stop(5 * time.Second)
 }
+
+// TestHealthExpectBody: an endpoint that answers 200 with a body saying it
+// is not ready is down, and comes back when the body does.
+func TestHealthExpectBody(t *testing.T) {
+	a, b := newBackend(t, "127.0.0.71"), newBackend(t, "127.0.0.72")
+	a.setBody("status: ready")
+	b.setBody("status: warming up")
+	d := startDaemon(t, zone+`checks: {web: {type: http, path: /health, interval: 100ms, timeout: 80ms, rise: 2, fall: 2, expect_body: ready}}
+domains:
+  - name: app.gslb.test
+    check: web
+    on_all_down: servfail
+    max_answers: 2
+    backends: [`+a.yaml("")+", "+b.yaml("")+`]
+`)
+	app := func() *dns.Msg { return q("app.gslb.test", dns.TypeA) }
+	d.waitAnswers(5*time.Second, app, a.IP)
+
+	b.setBody("ready")
+	d.waitAnswers(5*time.Second, app, a.IP, b.IP)
+	a.setBody("degraded") // still 200
+	d.waitAnswers(5*time.Second, app, b.IP)
+	for _, dom := range d.status().Domains {
+		for _, be := range dom.Backends {
+			if be.Addr == a.IP && (be.Health == nil || !strings.Contains(be.Health.Error, "body does not contain")) {
+				t.Fatalf("status API should say why %s is down: %+v", a.IP, be.Health)
+			}
+		}
+	}
+	d.stop(5 * time.Second)
+}
+
+// TestHealthFastInterval: two identical checks with a 1 s interval and fall
+// 3, one with fast_interval. After the same failure the fast one is marked
+// down in about one interval, the other in about three.
+func TestHealthFastInterval(t *testing.T) {
+	f1, f2 := newBackend(t, "127.0.0.73"), newBackend(t, "127.0.0.74")
+	s1, s2 := newBackend(t, "127.0.0.75"), newBackend(t, "127.0.0.76")
+	d := startDaemon(t, zone+`checks:
+  fast: {type: http, path: /health, interval: 1s, timeout: 80ms, rise: 2, fall: 3, fast_interval: 50ms}
+  slow: {type: http, path: /health, interval: 1s, timeout: 80ms, rise: 2, fall: 3}
+domains:
+  - name: fast.gslb.test
+    check: fast
+    backends: [`+f1.yaml("priority: 0")+", "+f2.yaml("priority: 1")+`]
+  - name: slow.gslb.test
+    check: slow
+    backends: [`+s1.yaml("priority: 0")+", "+s2.yaml("priority: 1")+`]
+`)
+	fastQ := func() *dns.Msg { return q("fast.gslb.test", dns.TypeA) }
+	slowQ := func() *dns.Msg { return q("slow.gslb.test", dns.TypeA) }
+	d.waitAnswers(5*time.Second, fastQ, f1.IP)
+	d.waitAnswers(5*time.Second, slowQ, s1.IP)
+	time.Sleep(1200 * time.Millisecond) // both probe loops are in steady state
+
+	f1.kill()
+	s1.kill()
+	start := time.Now()
+	took := func(mk func() *dns.Msg, want string) time.Duration {
+		eventually(t, 10*time.Second, "failover to "+want, func() error {
+			if got := d.answerSet(5, mk); len(got) != 1 || got[want] == 0 {
+				return fmt.Errorf("got %v", got)
+			}
+			return nil
+		})
+		return time.Since(start)
+	}
+	fast := took(fastQ, f2.IP)
+	slow := took(slowQ, s2.IP)
+	t.Logf("detection: %v with fast_interval, %v without", fast, slow)
+	// One gap of up to 1.1 s plus two of 55 ms and the probe timeouts.
+	if fast > 1500*time.Millisecond {
+		t.Errorf("with fast_interval, failover took %v, want about one interval", fast)
+	}
+	// One gap plus two full ones, never less than 2 x 0.9 s.
+	if slow < 1700*time.Millisecond {
+		t.Errorf("without fast_interval, failover took %v, want about three intervals", slow)
+	}
+	d.stop(5 * time.Second)
+}

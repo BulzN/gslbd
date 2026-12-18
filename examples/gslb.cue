@@ -34,6 +34,6 @@ topology: {for name, s in _sites {(name): {networks: s.networks, fallback: s.fal
 domains: [for svc in _services {
 	name:   "\(svc).gslb.example.com"
 	check:  "web"
-	rampup: "30s"
+	rampup: "2m"
 	backends: [for name, s in _sites {addr: s.ip, port: 443, region: name}]
 }]

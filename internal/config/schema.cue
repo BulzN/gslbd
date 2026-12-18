@@ -15,7 +15,7 @@ import (
 	"strings"
 )
 
-// A domain name as written by operators; gslbd lower-cases it and drops a
+// A domain name as written by operators. gslbd lower-cases it and drops a
 // trailing dot. RFC 1035 2.3.4: labels of 1..63 octets, names <= 253.
 #Name: string & =~"^[A-Za-z0-9_-]{1,63}(\\.[A-Za-z0-9_-]{1,63})*\\.?$" & strings.MaxRunes(254)
 
@@ -48,11 +48,13 @@ import (
 		// RFC 9018 cookie secret, 128 bits in hex. Share it across anycast
 		// instances so a client's server cookie stays valid on any of them.
 		// Empty: a random secret per process.
-		cookie_secret?: "" | =~"^[0-9a-fA-F]{32}$"
+		cookie_secret?:          "" | =~"^[0-9a-fA-F]{32}$"
+		cookie_secret_previous?: "" | =~"^[0-9a-fA-F]{32}$"
 	}
 	health?: {
 		max_in_flight?: int & >=1
 		startup_wait?:  #Duration
+		peers?: [...string & =~"^https?://"]
 	}
 	telemetry?: {
 		otlp_endpoint?:   "" | =~"^https?://"
@@ -81,6 +83,7 @@ import (
 	lifecycle?: {
 		shutdown_delay?: #Duration
 		watch_interval?: #Duration
+		pins_file?:      string
 	}
 	zones: [#Zone, ...#Zone]
 	checks?: [string]: #Check
@@ -118,9 +121,15 @@ import (
 	// A status or a status range, e.g. 200 or "200-299".
 	expect?:          (int & >=100 & <=599) | =~"^[1-5][0-9]{2}(-[1-5][0-9]{2})?$"
 	interval?:        #Duration
+	fast_interval?:   #Duration
 	timeout?:         #Duration
+	expect_body?:     string & !=""
 	rise?:            int & >=1
 	fall?:            int & >=1
+	detector?:        "consecutive" | "cusum"
+	healthy_loss?:    number & >0 & <1
+	failed_loss?:     number & >0 & <1
+	false_down_every?: #Duration
 	tls_skip_verify?: bool
 }
 

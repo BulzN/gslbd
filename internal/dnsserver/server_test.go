@@ -11,9 +11,9 @@ import (
 
 	"github.com/miekg/dns"
 
-	"cng-gslb/internal/config"
-	"cng-gslb/internal/health"
-	"cng-gslb/internal/state"
+	"github.com/BulzN/gslbd/internal/config"
+	"github.com/BulzN/gslbd/internal/health"
+	"github.com/BulzN/gslbd/internal/state"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))

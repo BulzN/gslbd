@@ -1,6 +1,6 @@
 // Package admin serves the operator HTTP endpoints: liveness, readiness,
 // Prometheus metrics, the JSON status API the UI consumes, and pprof.
-// It binds to localhost by default; it is not hardened for the internet.
+// It binds to localhost by default. It is not hardened for the internet.
 package admin
 
 import (
@@ -16,10 +16,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"cng-gslb/internal/health"
-	"cng-gslb/internal/querylog"
-	"cng-gslb/internal/state"
-	"cng-gslb/internal/telemetry"
+	"github.com/BulzN/gslbd/internal/health"
+	"github.com/BulzN/gslbd/internal/querylog"
+	"github.com/BulzN/gslbd/internal/state"
+	"github.com/BulzN/gslbd/internal/telemetry"
 )
 
 // Options wires the admin endpoints to the daemon.
@@ -34,6 +34,7 @@ type Options struct {
 	Generations func() []Generation
 	Use         func(id uint64) error
 	QueryLog    *querylog.Hub
+	Pins        *state.Pins
 }
 
 // Generation is one retained configuration (Vinyl's vcl.list).
@@ -49,6 +50,9 @@ type Generation struct {
 // to localhost or a management network only.
 func Handler(o Options) http.Handler {
 	snap, reg, ready, live := o.Snap, o.Registry, o.Ready, o.Live
+	if o.Pins == nil {
+		o.Pins, _ = state.OpenPins("") // in memory, never fails
+	}
 	mux := http.NewServeMux()
 	// Live query log, VSL style: GET /api/v1/log?q=<query>&limit=<n> streams
 	// matching answered queries as NDJSON until limit lines, the client
@@ -111,6 +115,37 @@ func Handler(o Options) http.Handler {
 			return
 		}
 		writeJSON(w, o.Generations())
+	})
+	// Backend pins, HAProxy's "set server state" and Vinyl's
+	// backend.set_health: PUT /api/v1/pins/<address>?state=auto|up|drain.
+	// The address is pinned in every domain that lists it.
+	mux.HandleFunc("GET /api/v1/pins", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, o.Pins.List())
+	})
+	mux.HandleFunc("PUT /api/v1/pins/{addr}", func(w http.ResponseWriter, r *http.Request) {
+		if !fromLoopback(r) {
+			http.Error(w, "pins are accepted from loopback only", http.StatusForbidden)
+			return
+		}
+		a, err := netip.ParseAddr(r.PathValue("addr"))
+		if err != nil {
+			http.Error(w, "addr: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		pin, ok := state.ParsePin(r.URL.Query().Get("state"))
+		if !ok {
+			http.Error(w, "state: one of auto, up, drain", http.StatusBadRequest)
+			return
+		}
+		if !snap.Load().HasBackend(a) {
+			http.Error(w, "no domain lists "+a.String(), http.StatusNotFound)
+			return
+		}
+		if err := o.Pins.Set(a, pin); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, o.Pins.List())
 	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
@@ -176,13 +211,22 @@ type DomainStatus struct {
 
 // BackendStatus describes one backend.
 type BackendStatus struct {
-	Addr     string       `json:"addr"`
-	Weight   uint32       `json:"weight"`
-	Priority uint32       `json:"priority"`
-	Region   string       `json:"region,omitempty"`
-	Checked  bool         `json:"checked"` // false: no health check configured
-	Up       bool         `json:"up"`
-	Health   *health.Info `json:"health,omitempty"`
+	Addr     string `json:"addr"`
+	Weight   uint32 `json:"weight"`
+	Priority uint32 `json:"priority"`
+	Region   string `json:"region,omitempty"`
+	Checked  bool   `json:"checked"`       // false: no health check configured
+	Up       bool   `json:"up"`            // what DNS is serving (majority, when peers are set)
+	LocalUp  bool   `json:"local_up"`      // this process's probe; peers vote on this, not on up
+	Pin      string `json:"pin,omitempty"` // operator override, absent on auto
+	// With affinity only: estimated first answers since the configuration
+	// was loaded, the share of the domain's answers that is, and the share
+	// its weight asks for among the backends of its priority and family.
+	// They are comparable when the domain has one priority and no regions.
+	Answers     uint64       `json:"answers,omitempty"`
+	AnswerShare float64      `json:"answer_share,omitempty"`
+	WeightShare float64      `json:"weight_share,omitempty"`
+	Health      *health.Info `json:"health,omitempty"`
 }
 
 func status(s *state.Snapshot) Status {
@@ -190,17 +234,43 @@ func status(s *state.Snapshot) Status {
 	for _, d := range s.Domains {
 		ds := DomainStatus{Name: d.Name, TTL: d.TTL, MaxAnswers: d.MaxAnswers, FailOpen: d.FailOpen, Affinity: d.Affinity, UpShare: d.UpShare}
 		for _, bs := range [][]state.Backend{d.V4, d.V6} {
+			first := len(ds.Backends)
 			for i := range bs {
 				b := &bs[i]
-				st := BackendStatus{Addr: b.Addr.String(), Weight: b.Weight, Priority: b.Priority, Region: s.RegionName(b.Region), Up: b.Up()}
+				st := BackendStatus{Addr: b.Addr.String(), Weight: b.Weight, Priority: b.Priority, Region: s.RegionName(b.Region), Up: b.Up(), LocalUp: true}
+				if pin := b.Pin(); pin != state.PinAuto {
+					st.Pin = pin.String()
+				}
 				if b.Health != nil {
 					info := b.Health.Info()
-					st.Checked, st.Health = true, &info
+					st.Checked, st.LocalUp, st.Health = true, info.Up, &info
 				}
+				st.Answers = b.Answers()
 				ds.Backends = append(ds.Backends, st)
 			}
+			shares(ds.Backends[first:], bs)
 		}
 		out.Domains = append(out.Domains, ds)
 	}
 	return out
+}
+
+// shares fills the answer and weight shares of one family of a domain with
+// affinity. out holds the status of bs, in the same order.
+func shares(out []BackendStatus, bs []state.Backend) {
+	var answers uint64
+	weight := map[uint32]uint64{} // by priority
+	for i := range bs {
+		answers += out[i].Answers
+		weight[bs[i].Priority] += uint64(bs[i].Weight)
+	}
+	if answers == 0 {
+		return
+	}
+	for i := range bs {
+		out[i].AnswerShare = float64(out[i].Answers) / float64(answers)
+		if w := weight[bs[i].Priority]; w > 0 {
+			out[i].WeightShare = float64(bs[i].Weight) / float64(w)
+		}
+	}
 }

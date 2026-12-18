@@ -12,6 +12,7 @@
 package health
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -27,7 +28,7 @@ import (
 	"syscall"
 	"time"
 
-	"cng-gslb/internal/telemetry"
+	"github.com/BulzN/gslbd/internal/telemetry"
 )
 
 // Spec describes how to probe a target. It is comparable, so a Target can be
@@ -39,10 +40,16 @@ type Spec struct {
 	ExpectLo      int
 	ExpectHi      int
 	Interval      time.Duration
+	FastInterval  time.Duration // probe gap while the verdict is in doubt, 0 means Interval
 	Timeout       time.Duration
+	ExpectBody    string // http, https: must appear in the first 4 KiB of the body
 	Rise          int
 	Fall          int
 	TLSSkipVerify bool
+	// With the cusum detector (internal/qos): a failure adds CusumFail to the
+	// score, a success takes off CusumSucc, down at CusumH. All zero: the
+	// consecutive detector, down after Fall failures in a row.
+	CusumFail, CusumSucc, CusumH int
 }
 
 // Target is one thing to probe.
@@ -67,10 +74,32 @@ type Status struct {
 	up      atomic.Bool
 	upSince atomic.Int64 // Mono() of the last transition to up; 0 if never
 	info    atomic.Pointer[Info]
+	// quorum, when set, makes Up report serve instead of the local probe.
+	// serve is the majority decision. The local probe stays in Info.
+	quorum atomic.Bool
+	serve  atomic.Bool
 }
 
-// Up reports the current verdict. A target that was never probed is down.
-func (s *Status) Up() bool { return s.up.Load() }
+// Up reports the verdict DNS should use. With no peers configured that is
+// the local probe. With peers, it is the last majority decision.
+func (s *Status) Up() bool {
+	if s.quorum.Load() {
+		return s.serve.Load()
+	}
+	return s.up.Load()
+}
+
+// UseQuorum switches Up to the majority bit. The first switch copies the
+// local verdict so DNS does not see a false down before the first vote.
+func (s *Status) UseQuorum(on bool) {
+	if on && !s.quorum.Load() {
+		s.serve.Store(s.up.Load())
+	}
+	s.quorum.Store(on)
+}
+
+// SetServing records the majority decision. It does not change the local probe.
+func (s *Status) SetServing(up bool) { s.serve.Store(up) }
 
 // UpSince returns the Mono() time of the last transition to up, 0 if none.
 func (s *Status) UpSince() int64 { return s.upSince.Load() }
@@ -227,7 +256,7 @@ func (c *Checker) run(ctx context.Context, t Target, st *Status, firstDone func(
 	defer firstDone() // also on early cancel, so Sync's channel always closes
 
 	check := c.newCheckFunc(t)
-	var okRun, failRun int
+	var det detector
 	var logWindow time.Time
 	var logged, suppressed int
 	timer := time.NewTimer(0) // first probe immediately
@@ -250,7 +279,7 @@ func (c *Checker) run(ctx context.Context, t Target, st *Status, firstDone func(
 		switch {
 		case err == nil:
 			c.results[resultSuccess].Add(1)
-			okRun, failRun = okRun+1, 0
+			det.add(&t.Spec, true)
 		case isLocal(err):
 			// Says nothing about the backend: keep the verdict and counters.
 			c.results[resultLocal].Add(1)
@@ -265,18 +294,18 @@ func (c *Checker) run(ctx context.Context, t Target, st *Status, firstDone func(
 			continue
 		default:
 			c.results[resultFailure].Add(1)
-			okRun, failRun = 0, failRun+1
+			det.add(&t.Spec, false)
 		}
 
 		prev := st.info.Load()
 		up := st.up.Load()
-		switch {
-		case prev == nil: // first observation decides, no hysteresis
+		if prev == nil { // first observation decides, no hysteresis
 			up = err == nil
-		case !up && okRun >= t.Spec.Rise:
-			up = true
-		case up && failRun >= t.Spec.Fall:
-			up = false
+		} else {
+			up = det.next(&t.Spec, up)
+		}
+		if up != st.up.Load() {
+			det.score = 0 // a new verdict starts a new sum
 		}
 
 		info := &Info{Up: up, Checked: true, LastCheck: start, Latency: time.Since(start)}
@@ -307,7 +336,14 @@ func (c *Checker) run(ctx context.Context, t Target, st *Status, firstDone func(
 		}
 		firstDone()
 
-		timer.Reset(jitter(t.Spec.Interval))
+		// While the verdict is in doubt (a streak against it has begun but
+		// not finished) probe at the fast interval, so a real change is
+		// confirmed sooner without probing a steady backend any harder.
+		gap := t.Spec.Interval
+		if f := t.Spec.FastInterval; f > 0 && ((up && det.failRun > 0) || (!up && det.okRun > 0)) {
+			gap = f
+		}
+		timer.Reset(jitter(gap))
 	}
 }
 
@@ -401,7 +437,7 @@ func (c *Checker) newCheckFunc(t Target) checkFunc {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	url := t.Spec.Type + "://" + addr + t.Spec.Path
-	lo, hi, host := t.Spec.ExpectLo, t.Spec.ExpectHi, t.Spec.Host
+	lo, hi, host, want := t.Spec.ExpectLo, t.Spec.ExpectHi, t.Spec.Host, t.Spec.ExpectBody
 
 	return func(ctx context.Context) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -416,11 +452,48 @@ func (c *Checker) newCheckFunc(t Target) checkFunc {
 		if err != nil {
 			return err
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 		_ = resp.Body.Close()
 		if resp.StatusCode < lo || resp.StatusCode > hi {
 			return fmt.Errorf("status %d not in %d-%d", resp.StatusCode, lo, hi)
 		}
+		if want != "" && !bytes.Contains(body, []byte(want)) {
+			return fmt.Errorf("body does not contain %q", want)
+		}
 		return nil
 	}
+}
+
+// detector holds what the probes of one target have shown so far, and turns it
+// into a verdict. It has no clock and no I/O, so tests can feed it outcomes.
+type detector struct {
+	okRun, failRun int // consecutive successes, consecutive failures
+	score          int // the cusum sum, see Spec.CusumFail
+}
+
+// add counts one probe.
+func (d *detector) add(sp *Spec, ok bool) {
+	if ok {
+		d.okRun, d.failRun = d.okRun+1, 0
+		d.score = max(0, d.score-sp.CusumSucc)
+		return
+	}
+	d.okRun, d.failRun = 0, d.failRun+1
+	d.score += sp.CusumFail
+}
+
+// next is the verdict after the probes counted so far, given the one now.
+// Down needs the failure rule: fall in a row, or the cusum at its threshold.
+// Up needs rise successes in a row, for both detectors: a backend that loses
+// part of its probes must not come back on two lucky ones.
+func (d *detector) next(sp *Spec, up bool) bool {
+	switch {
+	case !up && d.okRun >= sp.Rise:
+		return true
+	case up && sp.CusumH == 0 && d.failRun >= sp.Fall:
+		return false
+	case up && sp.CusumH > 0 && d.score >= sp.CusumH:
+		return false
+	}
+	return up
 }

@@ -1,0 +1,212 @@
+# The XDP pre-filter
+
+This document describes the in-kernel filter in `internal/xdpfilter`. The
+limits are written here because a flood is a bad time to discover them.
+It says what the filter does, what it needs, how to size it, what it
+cannot do, and which test backs each claim. Where a claim has not been
+verified, the text says so.
+
+## 1. Purpose
+
+A DNS server pays most of its cost in the kernel, before it sees a query. A flood therefore consumes CPU long before any application logic runs. The filter moves the cheapest decisions to the earliest point of the receive path, so that a packet that will be dropped is dropped there.
+
+The filter is optional, it is off by default, and it never answers a query. It only decides whether a packet is passed to the normal stack or dropped.
+
+## 2. Position in the packet path
+
+Where the program runs depends on the interface.
+
+| Interface | Mode | Where the program runs | Saving |
+|---|---|---|---|
+| Physical NIC with an XDP driver | native | In the driver, before a socket buffer exists. | Largest. |
+| veth, and drivers without XDP support | generic | After the socket buffer has been allocated. | Smaller. |
+| WireGuard, IPIP, GRE and other tunnels | generic | After the socket buffer has been allocated. | Smaller. |
+
+Tunnel devices have no native XDP hook, so on them the filter always runs in generic mode. It still drops the packets it should, but it does not avoid the allocation cost. A deployment that relies on driver-level performance must use a physical interface or a driver with native support.
+
+Native mode was verified on a real `virtio_net` interface (section 9). Generic mode was verified on the loopback device, on veth, and on real kernel tunnel devices: IPIP, SIT, ip6tnl (both families), WireGuard and VXLAN, with real packets and real DNS queries (section 2.1). GRE could not be created in the test kernel, so it is covered only by the packet corpus.
+
+### 2.1 Packet environments
+
+The filter sees the packet the kernel hands to the device it is attached to. On a tunnel device that is the inner packet, after the kernel has removed the tunnel. On the underlying device it is the outer packet, which is not a DNS query for the program unless the tunnel itself uses the policed port. The table lists what was tested. "Corpus" is `TestScapyCorpus`: scapy packets run through `BPF_PROG_TEST_RUN` in both modes, 386 cases with expectations written by hand in `testdata/corpus.py`. "Live" is `TestXDPTunnelPackets` and `TestXDPTunnelFlood`: real tunnel devices in a network namespace, generic mode, scapy packets and real DNS queries.
+
+| Packet kind | Mode | Verdict | Test |
+|---|---|---|---|
+| Ethernet, IPv4 or IPv6, UDP DNS query, no cookie | L2 | pass, counted `pass` (over budget: `drop_rate`) | corpus, `TestXDPFloodFilter` |
+| Query with a client cookie only | L2, L3 | pass, `pass` | corpus, live |
+| Query with a valid server cookie, current or previous secret | L2, L3 | pass, `pass_cookie` | corpus, live, `TestXDPCookieRotation` |
+| Cookie made with another secret, expired, or for another source address | L2, L3 | pass, `pass` (unproven) | corpus, live |
+| Response (QR set), UDP length below 20 | L2, L3 | drop, `drop_invalid` | corpus, live |
+| 802.1Q and 802.1ad (one or two tags) | L2 | as the inner packet | corpus |
+| Three VLAN tags, non-IP frames (ARP) | L2 | pass, not counted | corpus |
+| IPv4 options (IHL above 5) | L2, L3 | as without options | corpus, live |
+| IPv4 fragments, IPv6 extension headers (hop-by-hop, fragment, routing, destination) | L2, L3 | pass, not counted | corpus, live |
+| Lying UDP or IP lengths, truncated packets | L2, L3 | per the length rules of section 4.1 | corpus |
+| Query names of 255 bytes or more, compressed names, nine EDNS options | L2, L3 | pass, `pass` (unproven) | corpus |
+| TCP, ICMP, ICMPv6, UDP to another port | L2, L3 | pass, not counted | corpus, live |
+| Inner packet of IPIP, SIT, ip6tnl, GRE, on the tunnel device | L3 | as the inner packet | corpus, live (GRE: corpus only) |
+| Inner packet of WireGuard, on the `wg` device | L3 | as the inner packet | corpus, live |
+| Inner Ethernet frame of VXLAN, on the VXLAN device | L2 | as the inner packet | corpus, live |
+| The same tunnels on the underlying device (outer packet) | L2 | pass, not counted | corpus, live |
+| WireGuard handshake (148 bytes) and transport on UDP 51820 | L2, L3 | pass, not counted, unless 51820 is a policed port | corpus, live |
+| Flood from one address through each tunnel | L3, VXLAN L2 | dropped (`drop_rate`), a cookie client in another network is unaffected | live, `TestXDPTunnelFlood` |
+
+The L3 mode is chosen from the type of the device, so no setting is needed for a tunnel. The live tests check that the kernel reports the type the program assumes.
+
+## 3. Requirements
+
+| Item | Requirement | Reason |
+|---|---|---|
+| Kernel | 5.12 or later | Compare-and-swap on a map value. |
+| Kernel, multi-buffer | 5.18 or later, and a driver that supports it | The `xdp.frags` flag, needed for jumbo frames. |
+| Compiler, only to regenerate the object | clang 14 or later, option `-mcpu=v3` | Without it the build fails or the verifier refuses the program. |
+| Capabilities | CAP_BPF, CAP_NET_ADMIN, CAP_PERFMON | Load and attach. |
+| Placement | A node, not a restricted pod | The Pod Security restricted profile forbids these capabilities. |
+
+The compiled objects are committed, so building `gslbd` needs no compiler. Run `make generate` after editing `internal/xdpfilter/bpf/filter.c`.
+
+### 3.1 Drivers without multi-buffer support
+
+The program is marked fragment-aware. A driver that lacks multi-buffer support can refuse such a program at attach time. When that happens, `Attach` loads the program again without the flag and tries once more. The error returned, if both attempts fail, reports both causes.
+
+An interface with a jumbo MTU needs the fragment-aware program. If the driver cannot take it, the kernel refuses the second attempt and says that the MTU is too large. That message is the one the operator needs.
+
+The retry path was exercised with a forced failure (test `TestAttachRetriesWithoutFrags`). Success on a real driver without multi-buffer support has not been observed, because no such driver was available.
+
+## 4. Decision order
+
+For a UDP packet to a configured DNS port, the program applies these steps in order. All other traffic passes unchanged.
+
+1. A UDP length too short for a DNS header is dropped. A response (the QR bit set) is dropped, because it is reflection traffic aimed at the server.
+2. A source in an exempt network passes.
+3. The server cookie is checked (RFC 7873 and RFC 9018). A valid cookie proves that the source received an earlier reply, so its address is not forged.
+4. A query without that proof is charged to a global budget. The budget is kept per CPU, with no shared cache line.
+5. Every query, proven or not, is then charged to the budget of its source network, using the generic cell rate algorithm (ITU-T I.371, Annex A) with one theoretical arrival time per network.
+
+Step 4 comes before step 5 on purpose. A flood from random forged sources has no proof, so it is stopped by the global budget before the per-network table has to hold one entry for each forged network.
+
+### 4.1 What counts as a runt
+
+Only the UDP length decides. A frame can be shorter than a DNS header for two different reasons. The packet may be genuinely too short, or the driver may have delivered only the first buffer of a multi-buffer packet. The second case must not be dropped. For this reason the program drops a packet only if its declared UDP length is below 20 bytes, and it checks the QR bit only when that byte lies inside the first buffer. A packet whose DNS header is cut by the buffer is treated as unproven and passes to the later steps. Tests: `TestShortFirstBuffer`, `TestPassAndDropRules`.
+
+### 4.2 Interfaces without a link-layer header
+
+On such an interface the packet begins at the IP header, and the first four bits give the version. Version 4 and version 6 are parsed. Any other value passes untouched, and it is neither counted nor charged to a budget. Test: `TestL3VersionCheck`.
+
+Up to two VLAN tags (802.1Q and 802.1ad) are skipped on Ethernet. Test: `TestLinkLayers`.
+
+## 5. Configuration and sizing
+
+The settings are in the `xdp` block. The defaults are the values in `examples/gslb.yaml`.
+
+### 5.1 The per-network budget
+
+`queries_per_second` and `burst` set the budget of one source network. `ipv4_prefix` (default 24) and `ipv6_prefix` (default 56) set the network size. The budget is exact across CPUs, because the table entry is updated with an atomic compare-and-swap.
+
+All prefix lengths from 8 to 32 for IPv4, and from 16 to 128 for IPv6, were tested, including lengths that fall inside a byte and lengths that cross the middle of an IPv6 address. Test: `TestPrefixMasks`.
+
+### 5.2 The table size and eviction
+
+`table_size` is the number of source networks the table holds. When it is full, the least recently used entry is evicted.
+
+An eviction resets the evicted network to a full burst. It therefore makes the filter more permissive toward that network, not less. This is the opposite of the common concern that eviction penalises well-behaved clients. The real consequence is that an attacker who uses many networks can obtain a fresh burst each time an entry of theirs is evicted.
+
+The global budget of step 4 limits this for unproven traffic. An attacker who completes the cookie exchange is limited only by the per-network budget, and churn weakens that. The practical rule is to set `table_size` to at least twice the number of distinct source networks active within the window in which entries are kept. The memory in use can be read with `bpftool map show`.
+
+### 5.3 The global budget for unproven queries
+
+`unverified_queries_per_second_per_cpu` is a rate per receiving CPU. It is not a total.
+
+The budget admitted by an interface is the per-CPU rate multiplied by the number of CPUs that receive unproven traffic. Receive-side scaling decides that number. Traffic spread over N queues admits N buckets. Traffic concentrated on one queue admits one. The test `TestUnverifiedBudgetIsPerCPU` measures this directly, by pinning the program to one CPU and to two. With a rate of 10 per second and one second of burst, one CPU admitted 11 queries and two CPUs admitted 22.
+
+To admit about T unproven queries per second in total over Q queues with an even spread, set the per-CPU rate to T divided by Q. If the spread is uneven, the admitted total is lower than T, and first-time clients that land on a busy queue are dropped more often than the others. A single global counter would remove this effect, but all CPUs would then contend for one cache line at flood rates. That is the reason for the per-CPU design. A scheme that rebalances the shares from measured per-CPU demand is possible. It has not been built, because no skewed deployment has been measured yet.
+
+The rate must also respect the neighbour table when forged sources can lie inside the server's own network (RFC 6583). Each admitted forged query holds a neighbour entry for about three seconds, so the rate multiplied by three should stay below the neighbour table limit (`gc_thresh3`, 1024 by default). Test: `TestChaosNeighborExhaustion`.
+
+## 6. Cookie secrets and rotation
+
+RFC 9018 recommends that a server rotate its secret. During a rotation, clients still hold cookies made with the old secret. If the filter accepted only the new secret, every client would become unproven at the same moment and would meet the global budget together.
+
+For this reason the filter holds two keys, the current secret and, while configured, the previous one (`dns.cookie_secret_previous`). It tries the current key first and the previous key only on a miss, so the second hash is paid only by a packet that would otherwise be unproven.
+
+The secrets are read once, when the process starts. A rotation takes effect on restart or on an upgrade with `SIGUSR2`. The filter is given the same values as the DNS server, never the values of a reloaded configuration, so that the kernel and the server always agree on which cookies are valid. Tests: `TestPreviousSecret` for the program, and `TestXDPCookieRotation` for the whole path through the daemon. The second test includes a control case. With the previous secret dropped, the same query is unproven.
+
+The settings struct is rewritten in place, and the kernel does not copy a map value atomically. A packet that arrives during a rewrite may see a mixture of old and new fields. The cookie keys fail closed. A half-written key makes a valid cookie look invalid, and the query meets the global budget. No rewrite makes the filter more permissive.
+
+### 6.1 The wall clock
+
+The program compares the cookie timestamp with the wall clock. It derives the wall clock from the monotonic clock and an offset that the loader refreshes every 30 seconds. A step of the system clock is therefore followed after at most 30 seconds. A cookie is accepted if its age is between minus 300 and plus 3600 seconds, so a step smaller than five minutes is harmless. A larger step makes cookies look expired for up to 30 seconds, and they then meet the global budget.
+
+The monotonic clock stops while a machine is suspended, which does not occur on servers.
+
+## 7. Cost per packet
+
+The cost was measured with `BPF_PROG_TEST_RUN`, which the kernel times itself, over one million runs per path. The comparison between the previous program and the present one used an interleaved design. The two test binaries ran alternately, 25 rounds each, pinned to one CPU of the same machine, and the table gives medians. A single run was found to vary by more than 40 percent on a shared host. Only a comparison of this kind should be trusted.
+
+Machine: Intel Xeon (Skylake), two vCPUs under KVM, kernel 6.8, shared with other workloads.
+
+| Path | Previous | Present | Change |
+|---|---|---|---|
+| Not a DNS port | 25 ns | 24 ns | no change |
+| Per-network budget, IPv4, drop | 103 ns | 99 ns | −4 percent |
+| Per-network budget, IPv6, drop | 110 ns | 102 ns | −7 percent |
+| No cookie, global budget, drop | 76 ns | 76 ns | no change |
+| Client cookie only, global budget, drop | 92 ns | 91 ns | no change |
+| Valid IPv4 cookie, verified | 219 ns | 179 ns | −18 percent |
+| Valid IPv6 cookie, verified | 253 ns | 205 ns | −19 percent |
+
+The gain on the cookie paths comes from three changes. The SipHash key is split into two 64-bit words once, by the loader, instead of by sixteen byte loads on each packet. The clock is read once per packet instead of twice. The division that turns the clock into seconds is done only after a well-formed cookie has been found. The last change matters. When the division was done for every packet, the path for a client cookie only became about 10 percent slower, and the interleaved comparison showed it.
+
+The IPv6 gain on the per-network path comes from replacing a loop of sixteen byte operations by two 64-bit masks. It is small and the ranges of the two programs overlap, so it should be read as "not slower, probably a little faster".
+
+A configured exempt list adds a lookup in an LPM trie to every packet. On this machine it cost between 3 and 22 ns, and repeated runs disagreed. An empty trie costs nothing measurable, because a lookup in an empty trie returns at once. A flag that skips the lookup when the list is empty was built and measured, and it gained nothing. It was removed.
+
+Two changes were tried and rejected. Reading the cookie words with an unaligned eight-byte copy gave no gain (39 ns and 47 ns against 39 ns and 48 ns), because the compiler splits the load again, and it would have made the program depend on the byte order and the alignment rules of the host. The program therefore stays portable to the big-endian and strict-alignment architectures that `gslbd` also targets.
+
+## 8. Limits
+
+The filter does not stop everything. These limits are known.
+
+1. A flood from many real networks that complete the cookie exchange is limited only by the per-network budget. Eviction weakens that budget (section 5.2).
+2. IPv4 fragments and IPv6 packets with extension headers pass to the normal stack, which reassembles or parses them.
+3. The capacity of the filter is the capacity of the receive queues. Past the rate at which a queue can run the program, packets are lost before the program sees them, and legitimate packets are lost with the others. This was observed on a veth pair with one queue.
+4. One XDP program can be attached to an interface in a given mode. Another tool that attaches to the same interface conflicts with this one.
+5. The unproven budget is per CPU (section 5.3).
+6. The program does not walk IPv6 extension headers or IPv4 fragments, so a query sent behind a hop-by-hop header, or as the first fragment of a fragmented packet, passes without being counted or limited. The packet corpus fixes this behaviour. The same holds for a response sent as a first fragment.
+7. The program polices every UDP packet to a policed port as a DNS query. If a DNS port is shared with another protocol, for example WireGuard on the port the filter polices, that traffic is counted and rate limited as DNS. The live test shows 43 WireGuard packets counted as DNS when the underlay filter polices 51820. Do not police a port that another service uses.
+8. A server cookie is bound to the source address, and a query with a valid cookie still meets the per-network budget. A resolver in the same network as a flooding source (for example the same /24) shares the budget with it and loses queries, with or without a cookie. The live flood test uses a resolver in another network for that reason.
+9. A query with a third VLAN tag, or with more than eight EDNS options before the cookie, is not walked and counts as unproven. The checksums of the IP and UDP headers are not verified.
+10. A tunnel's software receive path has a per-CPU backlog before XDP runs. A flood that fills it loses legitimate packets, as a full receive ring does on a NIC (limit 3). The live flood test sends about 100000 queries per second, below that point.
+
+## 9. Tests
+
+| Claim | Test | Where it runs |
+|---|---|---|
+| The program passes the kernel verifier, on kernel 6.8 and 7.2 | the whole `internal/xdpfilter` suite | `make chaos`, and `scripts/xdp-remote.sh` on a real host |
+| Per-network budget is exact and shared inside the prefix | `TestBudgetPerSourceNetwork`, `TestIPv6Prefix` | unit |
+| All prefix lengths, both families | `TestPrefixMasks` | unit |
+| Runts and responses are dropped, other traffic passes | `TestPassAndDropRules` | unit |
+| A short first buffer is not dropped | `TestShortFirstBuffer` | unit |
+| Exempt networks, and live changes of them | `TestPassAndDropRules`, `TestLiveUpdate` | unit |
+| Cookie vectors of RFC 9018, appendix A | `TestCookieVectors` | unit |
+| Forged and expired cookies are rejected | `TestCookieRejects` | unit |
+| A name longer than 255 bytes is not proof | `TestQuestionNameBound` | unit |
+| The previous secret is accepted, with a control | `TestPreviousSecret` | unit |
+| The same through the daemon | `TestXDPCookieRotation` | E2E, privileged |
+| Global budget, and that proven queries bypass it | `TestUnverifiedBudget`, `TestProvenStillMeetNetworkBudget` | unit |
+| The global budget is per CPU | `TestUnverifiedBudgetIsPerCPU` | unit |
+| Link layers: 802.1Q, 802.1ad, no link-layer header | `TestLinkLayers`, `TestL3VersionCheck` | unit |
+| The retry without multi-buffer support | `TestLoadWithoutFrags`, `TestAttachRetriesWithoutFrags` | unit |
+| Cost per path | `TestCostPerPacket` | unit |
+| A single-network flood, generic and native mode | `TestXDPFloodFilter` | E2E, privileged |
+| A flood from forged sources | `TestXDPSpoofedFlood` | E2E, privileged |
+| Forged sources inside the local network | `TestChaosNeighborExhaustion` | E2E, privileged |
+| Native attach on a real NIC, exact budget, clean detach | `scripts/xdp-remote.sh` | a real host |
+| 386 scapy packets in 26 groups, in L2 and L3 mode, exact verdict and counter | `TestScapyCorpus` | unit, needs scapy (skips without it) |
+| The golden corpus is what the generator produces now | `TestScapyCorpusIsCurrent` | unit, needs scapy |
+| Real tunnels carry the packets to the program as the table says | `TestXDPTunnelPackets` | E2E, privileged, needs scapy and wireguard-tools |
+| A flood and a cookie flow through real tunnels | `TestXDPTunnelFlood` | E2E, privileged |
+
+The corpus generator is `internal/xdpfilter/testdata/corpus.py`. Its expectations are written by hand, from the rules of RFC 9018 and this document, not read from the program. It checks its own cookie code against the vectors of RFC 9018 appendix A. After a change to it, run `make corpus` and commit the result. `TestScapyCorpusIsCurrent` fails while the golden file is stale. The live sender is `internal/xdpfilter/testdata/tunnel_send.py`.
+
+`scripts/xdp-remote.sh` attaches the filter to a physical interface of a remote host. It uses the first free port, polices only that port, and runs `gslbd` under `timeout`. The kernel removes the attachment when the process exits, so the interface cannot be left filtered, even if the script or the connection is lost.

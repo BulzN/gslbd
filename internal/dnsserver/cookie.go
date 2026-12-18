@@ -51,6 +51,23 @@ func cookieHash(secret *[16]byte, client, head []byte, ip netip.Addr) uint64 {
 	return siphash24(secret, in[:n])
 }
 
+// validCookieAny accepts the current secret or, during a rollover, the
+// previous one (RFC 9018 §5). A cookie that matches only the previous
+// secret is valid and is renewed, so the client leaves holding a cookie
+// made with the current secret. New cookies are never minted with prev.
+func validCookieAny(cur, prev *[16]byte, hasPrev bool, client, server []byte, ip netip.Addr, now uint32) (valid, renew bool) {
+	if ok, renew := validCookie(cur, client, server, ip, now); ok {
+		return true, renew
+	}
+	if !hasPrev {
+		return false, true
+	}
+	if ok, _ := validCookie(prev, client, server, ip, now); ok {
+		return true, true
+	}
+	return false, true
+}
+
 // validCookie reports whether the server cookie in the query was issued by
 // us (or a peer with the same secret) for this client and is still fresh,
 // and whether it should be renewed.

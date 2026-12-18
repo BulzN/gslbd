@@ -22,14 +22,14 @@ import (
 	"syscall"
 	"time"
 
-	"cng-gslb/internal/admin"
-	"cng-gslb/internal/config"
-	"cng-gslb/internal/dnsserver"
-	"cng-gslb/internal/health"
-	"cng-gslb/internal/rrl"
-	"cng-gslb/internal/state"
-	"cng-gslb/internal/telemetry"
-	"cng-gslb/internal/xdpfilter"
+	"github.com/BulzN/gslbd/internal/admin"
+	"github.com/BulzN/gslbd/internal/config"
+	"github.com/BulzN/gslbd/internal/dnsserver"
+	"github.com/BulzN/gslbd/internal/health"
+	"github.com/BulzN/gslbd/internal/rrl"
+	"github.com/BulzN/gslbd/internal/state"
+	"github.com/BulzN/gslbd/internal/telemetry"
+	"github.com/BulzN/gslbd/internal/xdpfilter"
 )
 
 func main() {
@@ -89,7 +89,11 @@ func run() error {
 		return fmt.Errorf("admin %s: %w", cfg.Listen.Admin, err)
 	}
 
-	d := &daemon{log: log, checker: health.NewChecker(cfg.Health.MaxInFlight, log), resign: make(chan struct{}, 1)}
+	pins, err := state.OpenPins(cfg.Lifecycle.PinsFile)
+	if err != nil {
+		return err
+	}
+	d := &daemon{log: log, checker: health.NewChecker(cfg.Health.MaxInFlight, log), resign: make(chan struct{}, 1), pins: pins}
 	defer d.checker.Close()
 	reg := &telemetry.Registry{}
 	reg.Register(d.checker.Collect)
@@ -129,7 +133,13 @@ func run() error {
 	if err := cookieSecret(cfg.DNS.CookieSecret, &opts.CookieSecret); err != nil {
 		return err
 	}
-	d.cookie = opts.CookieSecret
+	if prev := cfg.DNS.CookieSecretPrevious; prev != "" {
+		if err := cookieSecret(prev, &opts.PrevCookieSecret); err != nil {
+			return err
+		}
+		opts.HasPrevCookie = true
+	}
+	d.secrets = cookieSecrets{cur: opts.CookieSecret, prev: opts.PrevCookieSecret, hasPrev: opts.HasPrevCookie}
 	if cfg.DNS.CookieSecret == "" {
 		log.Warn("dns.cookie_secret not set: using a random one, so server cookies do not survive a restart or move between anycast instances (RFC 9018 4.4)")
 	}
@@ -141,7 +151,7 @@ func run() error {
 	reg.Register(dns.Collect)
 
 	if cfg.XDP.Interface != "" {
-		f, err := xdpfilter.Attach(xdpConfig(cfg, &d.cookie))
+		f, err := xdpfilter.Attach(xdpConfig(cfg, &d.secrets))
 		if err != nil {
 			return fmt.Errorf("xdp: %w", err)
 		}
@@ -176,6 +186,10 @@ func run() error {
 	}
 	defer func() { stopExport(); <-exportDone }() // final flush on exit
 
+	stopQuorum := make(chan struct{})
+	go d.quorumLoop(stopQuorum)
+	defer close(stopQuorum)
+
 	var isReady atomic.Bool
 	isReady.Store(true)
 	// Request contexts derive from baseCtx, cancelled at shutdown, so
@@ -186,7 +200,7 @@ func run() error {
 		BaseContext: func(net.Listener) context.Context { return baseCtx },
 		Handler: admin.Handler(admin.Options{
 			Snap: &d.snap, Registry: reg, Ready: &isReady, Live: dnsSelfCheck(dns, cfg),
-			Generations: d.generations, Use: d.use, QueryLog: dns.QueryLog(),
+			Generations: d.generations, Use: d.use, QueryLog: dns.QueryLog(), Pins: pins,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
@@ -234,7 +248,7 @@ loop:
 			if err := upgrade(dns, admLn, time.Minute); err != nil {
 				log.Error("upgrade failed; still serving", "err", err)
 				if cfg.XDP.Interface != "" {
-					f, err := xdpfilter.Attach(xdpConfig(cfg, &d.cookie))
+					f, err := xdpfilter.Attach(xdpConfig(cfg, &d.secrets))
 					if err != nil {
 						log.Error("xdp: re-attach after the failed upgrade", "err", err)
 					} else {
@@ -279,8 +293,9 @@ type daemon struct {
 	snap    atomic.Pointer[state.Snapshot]
 	reloads [2]atomic.Uint64                 // applied, rejected
 	xdp     atomic.Pointer[xdpfilter.Filter] // nil when off or handed over
-	cookie  [16]byte                         // the DNS server's cookie secret, fixed at start
+	secrets cookieSecrets                    // the DNS server's cookie secrets, fixed at start
 	resign  chan struct{}                    // wakes the DNSSEC loop when a snapshot is applied
+	pins    *state.Pins                      // operator overrides, shared by every generation
 	seen    atomic.Value                     // digest of the configuration file last read
 
 	mu     sync.Mutex
@@ -354,8 +369,15 @@ func (d *daemon) activate(cfg *config.Config, id uint64) (<-chan struct{}, error
 		d.log.Warn("health checker undersized: probes will queue and detection will slow; raise health.max_in_flight",
 			"probes_in_flight_worst_case", int(l+0.5), "max_in_flight", m)
 	}
+	for _, a := range cfg.Advice() {
+		d.log.Warn(a)
+	}
 	statuses, ready := d.checker.Sync(state.Targets(cfg))
-	s, err := state.Build(cfg, statuses, id)
+	on := len(cfg.Health.Peers) > 0
+	for _, st := range statuses {
+		st.UseQuorum(on)
+	}
+	s, err := state.BuildPinned(cfg, statuses, d.pins, id)
 	if err != nil {
 		return nil, err
 	}
@@ -398,7 +420,7 @@ func (d *daemon) reload(path string, running *config.Config) {
 	}
 	d.reloads[0].Add(1)
 	if f := d.xdp.Load(); f != nil && cfg.XDP.Interface == running.XDP.Interface {
-		if err := f.Update(xdpConfig(cfg, &d.cookie)); err != nil {
+		if err := f.Update(xdpConfig(cfg, &d.secrets)); err != nil {
 			d.log.Error("xdp: update", "err", err)
 		}
 	} else if cfg.XDP.Interface != running.XDP.Interface {

@@ -6,7 +6,7 @@ import (
 
 	"github.com/miekg/dns"
 
-	"cng-gslb/internal/dnssec"
+	"github.com/BulzN/gslbd/internal/dnssec"
 )
 
 // signedFixture serves example.com signed by one CSK.

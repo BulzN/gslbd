@@ -10,7 +10,7 @@ import (
 	"os/exec"
 	"time"
 
-	"cng-gslb/internal/dnsserver"
+	"github.com/BulzN/gslbd/internal/dnsserver"
 )
 
 // Zero-loss upgrade (SIGUSR2), the model pingora and gdnsd's replace use:

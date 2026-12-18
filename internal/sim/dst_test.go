@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BulzN/gslbd/internal/qos"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 	"github.com/tetratelabs/wazero/sys"
@@ -50,7 +51,7 @@ func guest(t testing.TB) (wazero.Runtime, wazero.CompiledModule) {
 			return
 		}
 		wasm := filepath.Join(dir, "guest.wasm")
-		cmd := exec.Command("go", "build", "-o", wasm, "cng-gslb/internal/sim/guest")
+		cmd := exec.Command("go", "build", "-o", wasm, "github.com/BulzN/gslbd/internal/sim/guest")
 		cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			guestErr = fmt.Errorf("build guest: %w: %s", err, out)
@@ -307,6 +308,79 @@ func TestFailureDetectorQoS(t *testing.T) {
 		t.Logf("p=%.2f rise=%d fall=%d: %d probes, %d false downs, theory %.1f (T_MR = %.1f probes)", p, tc.rise, tc.fall, q.Probes, q.FalseDowns, want, cycle)
 		if math.Abs(float64(q.FalseDowns)-want) > 5*sd+2 {
 			t.Fatalf("false downs %d, theory %.1f +- %.1f (5 sd)", q.FalseDowns, want, 5*sd)
+		}
+	}
+}
+
+// qosRun runs the checker in the simulation with the given options.
+func qosRun(t *testing.T, seed uint64, loss, burst float64, rise, fall int, dur string, extra ...string) QoS {
+	t.Helper()
+	args := []string{"-qos", fmt.Sprint(loss), "-burst", fmt.Sprint(burst), "-rise", fmt.Sprint(rise), "-fall", fmt.Sprint(fall), "-duration", dur}
+	out, errOut, err := runGuest(t, seed, append(args, extra...)...)
+	var q QoS
+	if err != nil || json.Unmarshal(out, &q) != nil {
+		t.Fatalf("guest: %v %s %s", err, out, tail(errOut, 2000))
+	}
+	return q
+}
+
+// TestFailureDetectorBursts is TestFailureDetectorQoS with loss in bursts,
+// which is what the probes of a real backend see. The count of false downs
+// must match the chain of internal/qos, the same code that gslbd -check uses
+// to print its numbers, for the consecutive detector and for the cusum.
+func TestFailureDetectorBursts(t *testing.T) {
+	if testing.Short() || raceEnabled {
+		t.Skip("short or race build (run: make dst)")
+	}
+	const hours = 10
+	for _, tc := range []struct {
+		name        string
+		loss, burst float64
+		rise, fall  int
+		extra       []string
+		cycle       float64 // probes between false downs, from the chain
+	}{
+		{"consecutive, bursts of 3", 0.05, 3, 2, 3, nil, qos.NewGilbert(0.05, 3).Cycle(2, 3)},
+		{"consecutive, bursts of 6", 0.03, 6, 3, 4, nil, qos.NewGilbert(0.03, 6).Cycle(3, 4)},
+		{"consecutive, independent", 0.15, 0, 2, 3, nil, qos.Independent(0.15).Cycle(2, 3)},
+		{"cusum, bursts of 3", 0.05, 3, 3, 0, []string{"-cusum", "-healthy", "0.05", "-failed", "0.4", "-every", "50m"},
+			qos.NewCusum(0.05, 0.4, 3000).ToAlarm(qos.NewGilbert(0.05, 3)) + qos.NewGilbert(0.05, 3).ToRise(3)},
+		{"cusum, independent", 0.1, 0, 3, 0, []string{"-cusum", "-healthy", "0.05", "-failed", "0.4", "-every", "50m"},
+			qos.NewCusum(0.05, 0.4, 3000).ToAlarm(qos.Independent(0.1)) + qos.Independent(0.1).ToRise(3)},
+	} {
+		q := qosRun(t, 21, tc.loss, tc.burst, tc.rise, max(tc.fall, 1), fmt.Sprintf("%dh", hours), tc.extra...)
+		want := float64(q.Probes) / tc.cycle
+		t.Logf("%s: %d probes, %d false downs, chain says %.1f (one per %.0f probes)", tc.name, q.Probes, q.FalseDowns, want, tc.cycle)
+		if math.Abs(float64(q.FalseDowns)-want) > 5*math.Sqrt(want)+2 {
+			t.Errorf("%s: %d false downs, chain says %.1f", tc.name, q.FalseDowns, want)
+		}
+	}
+}
+
+// TestGrayFailureServing: a backend that loses a quarter of its probes. The
+// share of the time its verdict is up must match the chain: nearly always for
+// the consecutive detector, about a third of the time for the cusum.
+func TestGrayFailureServing(t *testing.T) {
+	if testing.Short() || raceEnabled {
+		t.Skip("short or race build (run: make dst)")
+	}
+	g := qos.Independent(0.25)
+	cu := qos.NewCusum(0.01, 0.25, 43200)
+	for _, tc := range []struct {
+		name  string
+		rise  int
+		fall  int
+		extra []string
+		want  float64
+	}{
+		{"consecutive fall 3 rise 2", 2, 3, nil, qos.DutyConsecutive(g, 2, 3)},
+		{"cusum rise 9", 9, 0, []string{"-cusum"}, cu.Duty(g, 9)},
+	} {
+		q := qosRun(t, 33, 0.25, 0, tc.rise, max(tc.fall, 1), "20h", tc.extra...)
+		got := float64(q.UpSamples) / float64(q.Samples)
+		t.Logf("%s: served %.3f of the time, chain says %.3f", tc.name, got, tc.want)
+		if math.Abs(got-tc.want) > 0.02 {
+			t.Errorf("%s: served %.3f, chain says %.3f", tc.name, got, tc.want)
 		}
 	}
 }

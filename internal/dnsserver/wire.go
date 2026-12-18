@@ -5,13 +5,13 @@ import (
 	"net/netip"
 	"time"
 
-	"cng-gslb/internal/config"
-	"cng-gslb/internal/dnssec"
-	"cng-gslb/internal/health"
-	"cng-gslb/internal/querylog"
-	"cng-gslb/internal/rrl"
-	"cng-gslb/internal/state"
-	"cng-gslb/internal/telemetry"
+	"github.com/BulzN/gslbd/internal/config"
+	"github.com/BulzN/gslbd/internal/dnssec"
+	"github.com/BulzN/gslbd/internal/health"
+	"github.com/BulzN/gslbd/internal/querylog"
+	"github.com/BulzN/gslbd/internal/rrl"
+	"github.com/BulzN/gslbd/internal/state"
+	"github.com/BulzN/gslbd/internal/telemetry"
 )
 
 // The hot path parses requests and writes responses directly in DNS wire
@@ -23,16 +23,17 @@ import (
 // library, and the parser is fuzzed.
 
 const (
-	headerLen    = 12
-	minUDP       = 512
-	maxQuery     = 4096 // larger queries are not legitimate for this server
-	respCap      = 4096 // worst-case response is ~1.3 KiB (16 AAAA + SOA + OPT)
-	optLen       = 11   // OPT RR without options
-	optNSID      = 3    // RFC 5001
-	optECS       = 8    // EDNS Client Subnet (RFC 7871)
-	optCookie    = 10   // DNS Cookies (RFC 7873)
-	optKeepalive = 11   // edns-tcp-keepalive (RFC 7828)
-	optEDE       = 15   // Extended DNS Errors (RFC 8914)
+	headerLen      = 12
+	minUDP         = 512
+	maxQuery       = 4096 // larger queries are not legitimate for this server
+	respCap        = 4096 // worst-case response is ~1.3 KiB (16 AAAA + SOA + OPT)
+	optLen         = 11   // OPT RR without options
+	optNSID        = 3    // RFC 5001
+	optECS         = 8    // EDNS Client Subnet (RFC 7871)
+	optCookie      = 10   // DNS Cookies (RFC 7873)
+	optKeepalive   = 11   // edns-tcp-keepalive (RFC 7828)
+	optEDE         = 15   // Extended DNS Errors (RFC 8914)
+	optZoneVersion = 19   // ZONEVERSION, RFC 9660. The query payload must be empty.
 
 	typeNXNAME = 128 // RFC 9824 meta-type, never a valid query
 
@@ -86,6 +87,7 @@ type query struct {
 	cookieOK    bool       // the server cookie is ours and fresh (RFC 9018)
 	cookieRenew bool       // ... but older than 30 minutes
 	cookieLen   int        // COOKIE option length; 0: none (RFC 7873)
+	zonever     bool       // empty ZONEVERSION option present (RFC 9660)
 	cookie      [40]byte   // client cookie (8) and server cookie (0 or 8..32)
 	nsid        bool       // NSID requested (RFC 5001)
 	keepalive   bool       // edns-tcp-keepalive present (RFC 7828)
@@ -110,9 +112,12 @@ type worker struct {
 	ns    uint16
 	addrs [config.MaxAnswersLimit]netip.Addr
 
-	ede     int    // Extended DNS Error for this response; -1: none
-	edeText string // optional EXTRA-TEXT
-	apexOff int    // offset of the zone apex in the query name; -1: no zone
+	ede      int    // Extended DNS Error for this response; -1: none
+	edeText  string // optional EXTRA-TEXT
+	apexOff  int    // offset of the zone apex in the query name; -1: no zone
+	zv       bool   // include ZONEVERSION (authoritative and the query asked)
+	zvLab    byte   // labels in the zone name, root label not counted
+	zvSerial uint32
 
 	slips  int                  // RRL: limited responses since the last slip
 	mono   int64                // monotonic clock, read once per batch
@@ -185,9 +190,10 @@ func (w *worker) handleInto(dst, req []byte, src netip.Addr, tcp bool) []byte {
 	}
 	q := &w.q
 	w.ede, w.edeText, w.apexOff = -1, "", -1
+	w.zv = false
 	rcode := q.parse(req)
 	if q.cookieLen == clientCookieLen+serverCookieLen {
-		q.cookieOK, q.cookieRenew = validCookie(&w.srv.opts.CookieSecret, q.cookie[:clientCookieLen], q.cookie[clientCookieLen:q.cookieLen], w.src.Unmap(), uint32(time.Now().Unix())) //nolint:gosec // RFC 1982 serial
+		q.cookieOK, q.cookieRenew = validCookieAny(&w.srv.opts.CookieSecret, &w.srv.opts.PrevCookieSecret, w.srv.opts.HasPrevCookie, q.cookie[:clientCookieLen], q.cookie[clientCookieLen:q.cookieLen], w.src.Unmap(), uint32(time.Now().Unix())) //nolint:gosec // RFC 1982 serial
 	}
 	switch {
 	case rcode != rcodeSuccess:
@@ -263,6 +269,9 @@ func (w *worker) answer(req []byte, q *query, src netip.Addr, tcp bool) []byte {
 	// are not implemented; an empty answer could be taken for an empty zone.
 	if zone != nil {
 		w.apexOff = apexOff
+		if q.zonever {
+			w.zv, w.zvLab, w.zvSerial = true, zoneLabels(q, apexOff), zone.Serial
+		}
 	}
 	switch {
 	case zone == nil:
@@ -512,6 +521,11 @@ func (w *worker) finish(q *query, rcode int, aa bool, tcp bool) []byte {
 			t := w.srv.opts.TCPIdle / (100 * time.Millisecond)
 			w.out = append(w.out, 0, optKeepalive, 0, 2, byte(t>>8), byte(t))
 		}
+		if w.zv {
+			// RFC 9660: LABELCOUNT, TYPE 0 (SOA-SERIAL), SOA SERIAL.
+			w.out = append(w.out, 0, optZoneVersion, 0, 6, w.zvLab, 0,
+				byte(w.zvSerial>>24), byte(w.zvSerial>>16), byte(w.zvSerial>>8), byte(w.zvSerial))
+		}
 		if w.ede >= 0 {
 			w.out = append(w.out, 0, optEDE, byte((2+len(w.edeText))>>8), byte(2+len(w.edeText)), byte(w.ede>>8), byte(w.ede))
 			w.out = append(w.out, w.edeText...)
@@ -569,7 +583,7 @@ func (q *query) parse(req []byte) int {
 	q.edns, q.ednsVer, q.do, q.udpSize = false, 0, false, 0
 	q.ecsLen, q.ecsAddr = 0, netip.Addr{}
 
-	q.cookieLen, q.nsid, q.keepalive, q.cookieOK, q.cookieRenew = 0, false, false, false, false
+	q.cookieLen, q.nsid, q.keepalive, q.cookieOK, q.cookieRenew, q.zonever = 0, false, false, false, false, false
 	qd, an, ns, ar := be16(req[4:]), be16(req[6:]), be16(req[8:]), be16(req[10:])
 	q.qd = qd
 	if qd > 1 {
@@ -677,6 +691,12 @@ func (q *query) parseOptions(b []byte) bool {
 			q.nsid = true // any payload is ignored (RFC 5001 2.2)
 		case optKeepalive:
 			q.keepalive = true
+		case optZoneVersion:
+			// RFC 9660 3.2.1: the query option is empty, and there is only one.
+			if len(data) != 0 || q.zonever {
+				return false
+			}
+			q.zonever = true
 		}
 		// Other options are ignored (RFC 6891 6.1.2).
 	}
@@ -693,6 +713,18 @@ func (w *worker) serverCookie(q *query, dst *[serverCookieLen]byte) {
 	serverCookie(dst, &w.srv.opts.CookieSecret, q.cookie[:clientCookieLen], w.src.Unmap(), uint32(time.Now().Unix())) //nolint:gosec // RFC 1982 serial
 }
 
+// zoneLabels is the RFC 9660 LABELCOUNT: labels of the zone name inside
+// the question, not counting the root label.
+func zoneLabels(q *query, apexOff int) byte {
+	n := 0
+	for i := range q.nLabels {
+		if int(q.labels[i]) >= apexOff {
+			n++
+		}
+	}
+	return byte(n)
+}
+
 // optionsLen is the OPT RDATA length finish will write.
 func (w *worker) optionsLen(q *query, cookie, tcp bool) int {
 	n := 0
@@ -707,6 +739,9 @@ func (w *worker) optionsLen(q *query, cookie, tcp bool) int {
 	}
 	if tcp && q.keepalive {
 		n += 6
+	}
+	if w.zv {
+		n += 10 // option header plus 6 octets
 	}
 	if w.ede >= 0 {
 		n += 6 + len(w.edeText)

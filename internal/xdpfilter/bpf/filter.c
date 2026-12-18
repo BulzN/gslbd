@@ -1,29 +1,46 @@
-// SPDX-License-Identifier: (MIT OR GPL-2.0)
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// XDP pre-filter for gslbd: runs in the network driver, before the kernel
-// allocates a socket buffer, on every packet the interface receives.
+// This file is part of gslbd and is licensed like the rest of it. The object
+// declares "Dual MIT/GPL" in the LICENSE string at the end, because the kernel
+// refuses GPL-only helper functions to any other string, and it does not
+// accept AGPL. Keep that string, or the program will not load. See
+// docs/licenses.md.
+//
+// XDP pre-filter for gslbd. On a native driver it runs on the receive path
+// before the kernel allocates a socket buffer. On an interface with no
+// native XDP support (veth in generic mode, and the tunnel devices
+// WireGuard, IPIP and GRE, which have no native hook at all) it runs in
+// generic mode, after the skb exists, so the per-packet saving there is
+// smaller. It is a filter either way.
 //
 // For UDP to the configured DNS ports, in this order:
-//   1. Runts (shorter than a DNS header) and DNS responses (QR set:
-//      reflection traffic aimed at us) are dropped.
+//   1. Runts (a UDP length too short for a DNS header) and DNS responses
+//      (QR set: reflection traffic aimed at us) are dropped.
 //   2. Exempt networks (an LPM trie) pass.
 //   3. DNS cookie check (RFC 7873, RFC 9018). A query whose server cookie
 //      carries a valid SipHash-2-4 MAC for its source address, made with
-//      the secret gslbd uses, and a fresh timestamp, proves that the
-//      source received an earlier response: its address is not spoofed.
+//      the secret gslbd uses (or the previous one during a rotation,
+//      RFC 9018 section 5), and a fresh timestamp, proves that the source
+//      received an earlier response: its address is not spoofed.
 //   4. Queries without that proof share a global budget (GCRA per CPU, so
-//      no cache line is shared between CPUs). A flood from spoofed,
-//      random sources has no proof and dies here, before the per-network
-//      table below would have to insert one entry per forged network.
+//      no cache line is shared between CPUs). A flood from spoofed, random
+//      sources has no proof and dies here, before the per-network table
+//      below would have to insert one entry per forged network.
 //   5. Every query, proven or not, then meets the budget of its source
 //      network (IPv4 /N, IPv6 /M): GCRA with one theoretical arrival time
 //      per network in an LRU hash, updated with compare-and-swap, so the
 //      budget is exact across CPUs.
+//
 // All other traffic passes untouched. Frames may carry up to two VLAN tags;
-// on interfaces without a link-layer header (WireGuard, IPIP, GRE) the
-// packet starts at the IP header. The program is fragment-aware
-// (xdp.frags): it reads only the first buffer, so drivers accept it on
-// jumbo-MTU interfaces.
+// on an L3 interface the packet starts at the IP header. The program is
+// fragment-aware (xdp.frags): it reads only the first buffer, so drivers
+// accept it on jumbo-MTU interfaces, and a DNS message split across buffers
+// (its payload not in the first one) is treated as unproven, never dropped
+// for being short.
+//
+// Toolchain: compile with clang and -mcpu=v3. The compare-and-swap on a map
+// value needs kernel 5.12+, and xdp.frags needs 5.18+ with a multi-buffer
+// driver; the loader retries without the frags flag on older kernels.
 
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
@@ -35,19 +52,22 @@
 #include <bpf/bpf_helpers.h>
 
 struct settings {
-	__u64 period_ns;     // ns between conforming queries from one network; 0: filter off
-	__u64 burst_ns;      // burst tolerance
-	__u64 uv_period_ns;  // per CPU: ns between unproven queries; 0: no global budget
-	__u64 uv_burst_ns;   // burst tolerance of that budget
+	__u64 period_ns;      // ns between conforming queries from one network; 0: filter off
+	__u64 burst_ns;       // burst tolerance
+	__u64 uv_period_ns;   // per CPU: ns between unproven queries; 0: no global budget
+	__u64 uv_burst_ns;    // burst tolerance of that budget
 	__s64 wall_offset_ns; // CLOCK_REALTIME - CLOCK_MONOTONIC, kept fresh by the loader
-	__u8 secret[16];     // cookie secret (SipHash key), as gslbd holds it
-	__u32 v4_mask;       // IPv4 prefix mask, network byte order
-	__u32 v6_bytes;      // whole bytes of the IPv6 prefix kept
-	__u8 v6_tail;        // mask for the partial byte after them
-	__u8 l3;             // 1: no link-layer header (the packet starts at IP)
-	__u8 cookies;        // 1: check cookies
-	__u8 pad;
-	__u16 ports[4];      // DNS ports, network byte order; 0: unused
+	__u64 k0, k1;         // SipHash key (current cookie secret), precomputed
+	__u64 pk0, pk1;       // SipHash key (previous cookie secret), for rotation
+	__u64 v6_mask_hi;     // first 8 bytes of the IPv6 prefix mask, network order
+	__u64 v6_mask_lo;     // last 8 bytes
+	__u32 v4_mask;        // IPv4 prefix mask, network byte order
+	__u8 l3;              // 1: no link-layer header (the packet starts at IP)
+	__u8 cookies;         // 1: check cookies
+	__u8 has_prev;        // 1: pk0/pk1 hold a previous secret to also try
+	__u8 pad8;
+	__u16 ports[4];       // DNS ports, network byte order; 0: unused
+	__u16 pad;
 };
 
 struct key {
@@ -182,10 +202,11 @@ static __always_inline __u64 le64(const __u8 *b)
 	} while (0)
 
 // siphash24 over m[0..n-1], words already little-endian decoded; the last
-// word carries the message length in its top byte (SipHash's padding).
-static __always_inline __u64 siphash24(const __u8 *key, const __u64 *m, int n)
+// word carries the message length in its top byte (SipHash's padding). The
+// key words k0/k1 are precomputed by the loader (le64 of the 16-byte
+// secret), so the hot path does no key byte-loads.
+static __always_inline __u64 siphash24(__u64 k0, __u64 k1, const __u64 *m, int n)
 {
-	__u64 k0 = le64(key), k1 = le64(key + 8);
 	__u64 v0 = k0 ^ 0x736f6d6570736575ULL, v1 = k1 ^ 0x646f72616e646f6dULL;
 	__u64 v2 = k0 ^ 0x6c7967656e657261ULL, v3 = k1 ^ 0x7465646279746573ULL;
 #pragma unroll
@@ -209,9 +230,15 @@ static __always_inline __u64 siphash24(const __u8 *key, const __u64 *m, int n)
 // cookie (RFC 9018: version 1, 16 bytes, timestamp within -300..+3600 s,
 // hash over client cookie | version | reserved | timestamp | source IP).
 // The OPT record must be the first additional record, as every resolver
-// sends it; anything else counts as no proof. ip is 4 or 16 bytes.
+// sends it; anything else counts as no proof. ip is 4 or 16 bytes. now is
+// the monotonic clock in ns, read once by the caller (one ktime call per
+// packet, shared with the rate limiters). It becomes wall-clock seconds only
+// below, after a well-formed cookie has been found: that is a 64-bit divide,
+// which the many packets without a cookie must not pay for. The current
+// secret is tried first, then the previous one if the loader provided one,
+// so a secret rotation does not strand clients.
 static __always_inline int valid_cookie(const struct settings *cfg, __u8 *dns, void *end,
-					__u32 len, const __u8 *ip, int iplen)
+					__u32 len, const __u8 *ip, int iplen, __u64 now)
 {
 	__u32 qd, an, ns, ar;
 	if (ld16(dns, end, 4, &qd) || ld16(dns, end, 6, &an) || ld16(dns, end, 8, &ns) ||
@@ -222,6 +249,10 @@ static __always_inline int valid_cookie(const struct settings *cfg, __u8 *dns, v
 	__u32 off = 12, l;
 	int i;
 	for (i = 0; i < 128; i++) { // labels of the question name
+		// A name is at most 255 octets with its root byte (RFC 1035
+		// 2.3.4): the bytes taken so far plus at least one more must fit.
+		if (off - 12 >= 255)
+			return 0;
 		if (ld8(dns, end, off, &l))
 			return 0;
 		if (l == 0)
@@ -255,22 +286,30 @@ static __always_inline int valid_cookie(const struct settings *cfg, __u8 *dns, v
 			if (c[8] != 1) // server cookie version
 				return 0;
 			__u32 ts = (__u32)c[12] << 24 | (__u32)c[13] << 16 | (__u32)c[14] << 8 | c[15];
-			__u32 now = (__u32)((bpf_ktime_get_ns() + cfg->wall_offset_ns) / 1000000000ULL);
-			__s32 age = (__s32)(now - ts); // RFC 1982 serial arithmetic
+			__u32 now_s = (__u32)((now + cfg->wall_offset_ns) / 1000000000ULL);
+			__s32 age = (__s32)(now_s - ts); // RFC 1982 serial arithmetic
 			if (age > 3600 || age < -300)
 				return 0;
 			__u64 m[5] = {};
+			int n;
 			m[0] = le64(c);
 			m[1] = le64(c + 8);
 			if (iplen == 4) {
 				m[2] = (__u64)ip[0] | (__u64)ip[1] << 8 | (__u64)ip[2] << 16 |
 				       (__u64)ip[3] << 24 | (__u64)20 << 56;
-				return siphash24(cfg->secret, m, 3) == le64(c + 16);
+				n = 3;
+			} else {
+				m[2] = le64(ip);
+				m[3] = le64(ip + 8);
+				m[4] = (__u64)32 << 56;
+				n = 5;
 			}
-			m[2] = le64(ip);
-			m[3] = le64(ip + 8);
-			m[4] = (__u64)32 << 56;
-			return siphash24(cfg->secret, m, 5) == le64(c + 16);
+			__u64 mac = le64(c + 16);
+			if (siphash24(cfg->k0, cfg->k1, m, n) == mac)
+				return 1;
+			if (cfg->has_prev && siphash24(cfg->pk0, cfg->pk1, m, n) == mac)
+				return 1;
+			return 0;
 		}
 		p += 4 + olen;
 	}
@@ -293,7 +332,13 @@ int dns_filter(struct xdp_md *ctx)
 		__u8 *v = data;
 		if ((void *)(v + 1) > end)
 			return XDP_PASS;
-		proto = (v[0] >> 4) == 4 ? bpf_htons(ETH_P_IP) : bpf_htons(ETH_P_IPV6);
+		__u8 ver = v[0] >> 4;
+		if (ver == 4)
+			proto = bpf_htons(ETH_P_IP);
+		else if (ver == 6)
+			proto = bpf_htons(ETH_P_IPV6);
+		else
+			return XDP_PASS; // not IP: not ours to police
 	} else {
 		struct ethhdr *eth = data;
 		if ((void *)(eth + 1) > end)
@@ -349,16 +394,16 @@ int dns_filter(struct xdp_md *ctx)
 		if (!dns_port(cfg, udp->dest))
 			return XDP_PASS;
 		k.family = 6;
-#pragma unroll
-		for (int i = 0; i < 16; i++) {
-			__u8 b = ip6->saddr.in6_u.u6_addr8[i];
-			if (i == cfg->v6_bytes)
-				b &= cfg->v6_tail;
-			else if (i > cfg->v6_bytes)
-				b = 0;
-			k.addr[i] = b;
-		}
-		__builtin_memcpy(src, ip6->saddr.in6_u.u6_addr8, 16);
+		// Two precomputed masks, two ANDs, instead of a 16-byte loop.
+		__u64 hi, lo;
+		__builtin_memcpy(&hi, &ip6->saddr.in6_u.u6_addr8[0], 8);
+		__builtin_memcpy(&lo, &ip6->saddr.in6_u.u6_addr8[8], 8);
+		__builtin_memcpy(src, &hi, 8);
+		__builtin_memcpy(src + 8, &lo, 8);
+		hi &= cfg->v6_mask_hi;
+		lo &= cfg->v6_mask_lo;
+		__builtin_memcpy(k.addr, &hi, 8);
+		__builtin_memcpy(k.addr + 8, &lo, 8);
 		srclen = 16;
 		struct lpm6 lk = {.prefixlen = 128};
 		__builtin_memcpy(lk.addr, ip6->saddr.in6_u.u6_addr8, 16);
@@ -371,8 +416,16 @@ int dns_filter(struct xdp_md *ctx)
 	// Ethernet pads short frames to 60 bytes, so a runt arrives followed by
 	// padding that would otherwise look like a header.
 	__u8 *dns = (void *)(udp + 1);
-	if (bpf_ntohs(udp->len) < sizeof(*udp) + 12 || (void *)(dns + 12) > end || (dns[2] & 0x80)) {
-		count(ST_DROP_INVALID); // runt, or a response sent to us
+	__u16 ulen = bpf_ntohs(udp->len);
+	if (ulen < sizeof(*udp) + 12) { // declared too short for a DNS header
+		count(ST_DROP_INVALID);
+		return XDP_DROP;
+	}
+	// QR set means a response aimed at us (reflection). Only drop when the
+	// flags byte is actually in this buffer; with xdp.frags it may be in a
+	// later one, and a short first buffer is not grounds to drop.
+	if ((void *)(dns + 3) <= end && (dns[2] & 0x80)) {
+		count(ST_DROP_INVALID);
 		return XDP_DROP;
 	}
 	if (exempt) {
@@ -381,8 +434,8 @@ int dns_filter(struct xdp_md *ctx)
 	}
 
 	__u64 now = bpf_ktime_get_ns();
-	__u32 len = bpf_ntohs(udp->len) - sizeof(*udp);
-	int proven = cfg->cookies && valid_cookie(cfg, dns, end, len, src, srclen);
+	__u32 len = ulen - sizeof(*udp);
+	int proven = cfg->cookies && valid_cookie(cfg, dns, end, len, src, srclen, now);
 	if (!proven && cfg->uv_period_ns) {
 		__u64 *ut = bpf_map_lookup_elem(&uv_tat, &zero);
 		if (ut) {

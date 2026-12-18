@@ -6,7 +6,7 @@ RUN_FLAGS  := --rm -v "$(CURDIR)":/src -v "$(shell go env GOMODCACHE)":/go/pkg/m
 DOCKER     := docker run $(RUN_FLAGS) $(TEST_IMAGE)
 PRIV       := docker run --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON --cap-add SYS_ADMIN $(RUN_FLAGS) $(TEST_IMAGE)
 
-.PHONY: all test lint fuzz bench dst test-image e2e e2e-local loadtest chaos generate image k8s-e2e vuln sbom check
+.PHONY: all test lint fuzz bench dst determinism test-image e2e e2e-local loadtest chaos generate corpus image k8s-e2e vuln sbom check
 
 all: check
 
@@ -30,6 +30,11 @@ bench:
 SEEDS ?= 256
 dst:
 	go test ./internal/sim -count=1 -v -run 'TestDST|TestFailureDetectorQoS' -dst.seeds=$(SEEDS)
+
+# The rendezvous hashing vectors on six architectures (qemu in Docker):
+# the same bits on arm64, amd64, s390x, ppc64le, riscv64 and 386.
+determinism:
+	scripts/determinism.sh
 
 # The container the Linux suites run in (e2e/image/Dockerfile); cached.
 test-image:
@@ -55,13 +60,37 @@ loadtest: test-image
 chaos: test-image
 	$(PRIV) sh -c 'go test -count=1 -v ./internal/xdpfilter && go test -count=1 -v -run "Chaos|XDP" ./e2e'
 
+# Regenerate the scapy packet corpus of the XDP filter. The expectations in
+# internal/xdpfilter/testdata/corpus.py are written by hand, the packets by
+# scapy. Commit the result.
+corpus: test-image
+	$(DOCKER) sh -c 'python3 internal/xdpfilter/testdata/corpus.py > internal/xdpfilter/testdata/corpus.jsonl'
+
 # Regenerate the XDP objects (bpf2go) after editing internal/xdpfilter/bpf.
 generate: test-image
 	$(DOCKER) sh -c 'cd internal/xdpfilter && go generate ./...'
 
 # OCI image (Red Hat hardened static base, FIPS module, non-root, pinned digests).
+# The index covers the platforms those bases publish: amd64, arm64, s390x.
+# ppc64le and riscv64 are not in the base, so they are not in the image.
+# dist/ is gitignored. gslbd:dev is the host platform, for kind and sbom.
+PLATFORMS ?= linux/amd64,linux/arm64,linux/s390x
+HOST_PLATFORM ?= linux/$(shell docker version --format '{{.Server.Arch}}')
+BUILDER ?= linux_builder
 image:
-	docker build -t gslbd:dev .
+	mkdir -p dist
+	rm -rf dist/gslbd-oci
+	docker buildx build --builder $(BUILDER) \
+		--platform $(PLATFORMS) \
+		--provenance=false --sbom=false \
+		-o type=oci,tar=false,dest=dist/gslbd-oci \
+		.
+	docker buildx imagetools inspect oci-layout://$(CURDIR)/dist/gslbd-oci
+	docker buildx build --builder $(BUILDER) \
+		--platform $(HOST_PLATFORM) \
+		--provenance=false --sbom=false \
+		-t gslbd:dev --load \
+		.
 
 # SBOM and CVE scan of that image. Syft and Grype are pinned by digest.
 # A High or Critical in a Go module that has a fixed release fails the

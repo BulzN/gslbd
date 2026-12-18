@@ -20,7 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"cng-gslb/internal/telemetry"
+	"github.com/BulzN/gslbd/internal/telemetry"
 )
 
 // Record is one answered query.

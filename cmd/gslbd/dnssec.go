@@ -9,9 +9,9 @@ import (
 
 	"github.com/miekg/dns"
 
-	"cng-gslb/internal/config"
-	"cng-gslb/internal/dnssec"
-	"cng-gslb/internal/state"
+	"github.com/BulzN/gslbd/internal/config"
+	"github.com/BulzN/gslbd/internal/dnssec"
+	"github.com/BulzN/gslbd/internal/state"
 )
 
 // keygenFlags are the -dnssec-keygen options.

@@ -1,0 +1,122 @@
+package xdpfilter
+
+import (
+	"errors"
+	"os"
+	"runtime"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+// onCPU runs fn with the calling thread pinned to cpu. BPF_PROG_TEST_RUN
+// executes on the CPU of the calling thread, so this is how a test chooses
+// which per-CPU map slot the program uses.
+func onCPU(t *testing.T, cpu int, fn func()) {
+	t.Helper()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var old unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &old); err != nil {
+		t.Skipf("sched_getaffinity: %v", err)
+	}
+	var set unix.CPUSet
+	set.Set(cpu)
+	if err := unix.SchedSetaffinity(0, &set); err != nil {
+		t.Skipf("sched_setaffinity(%d): %v", cpu, err)
+	}
+	defer func() { _ = unix.SchedSetaffinity(0, &old) }()
+	fn()
+}
+
+func allowedCPUs(t *testing.T) []int {
+	t.Helper()
+	var set unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &set); err != nil {
+		t.Skipf("sched_getaffinity: %v", err)
+	}
+	var out []int
+	for i := range 1024 {
+		if set.IsSet(i) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// TestUnverifiedBudgetIsPerCPU characterises, and so documents, how the
+// global budget for unproven queries behaves when receive-side scaling
+// spreads traffic unevenly. Each CPU has its own bucket (no shared cache
+// line, no atomics), so the budget the interface admits is the per-CPU rate
+// times the number of CPUs that actually receive unproven traffic. Spread
+// over N queues it admits N buckets; concentrated on one queue it admits one.
+// The configured rate is a per-CPU rate and must be sized for the queues
+// that carry traffic; see the xdp section of docs/cloud-native.md.
+func TestUnverifiedBudgetIsPerCPU(t *testing.T) {
+	cpus := allowedCPUs(t)
+	if len(cpus) < 2 {
+		t.Skip("needs two CPUs")
+	}
+	// 10/s per CPU with 1 s of burst: 11 unproven queries per CPU, then drops.
+	// The per-network budget is set high so only the global one acts.
+	cfg := func(c *Config) { c.UnverifiedPerCPU = 10; c.QueriesPerSecond = 1e6 }
+	pkt := packet("192.0.2.1", 53, query)
+	run := func(f *Filter, cpu, n int) {
+		onCPU(t, cpu, func() {
+			if _, _, err := f.Cost(pkt, n); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	v := vectors[0]
+
+	skewed := cookieFilter(t, v.secret, v.ts, 0, cfg)
+	run(skewed, cpus[0], 200) // every unproven query lands on one CPU
+	st := skewed.Stats()
+	if st[StatPass] != 11 || st[StatDropUnverified] != 189 {
+		t.Fatalf("one CPU: pass %d drop %d, want 11/189", st[StatPass], st[StatDropUnverified])
+	}
+
+	spread := cookieFilter(t, v.secret, v.ts, 0, cfg)
+	run(spread, cpus[0], 100) // the same 200 queries, half on each of two CPUs
+	run(spread, cpus[1], 100)
+	st = spread.Stats()
+	if st[StatPass] != 22 || st[StatDropUnverified] != 178 {
+		t.Fatalf("two CPUs: pass %d drop %d, want 22/178", st[StatPass], st[StatDropUnverified])
+	}
+}
+
+// TestLoadWithoutFrags: the program Attach falls back to when a driver
+// refuses the multi-buffer flag must behave the same.
+func TestLoadWithoutFrags(t *testing.T) {
+	f := load(t, Config{noFrags: true})
+	if f.Frags() {
+		t.Fatal("loaded with the frags flag")
+	}
+	if p, d := verdicts(t, f, packet("192.0.2.7", 53, query), 100); p != 11 || d != 89 {
+		t.Fatalf("pass %d drop %d, want 11/89", p, d)
+	}
+	g := load(t, Config{})
+	if !g.Frags() {
+		t.Skip("kernel loaded the program without the frags flag")
+	}
+}
+
+// TestAttachRetriesWithoutFrags drives Attach's fallback: loopback has no
+// native XDP, so forcing native mode fails the fragment-aware attempt, and
+// Attach must try again without the flag and report both errors. (That a
+// real driver without multi-buffer support then accepts the second attempt
+// needs such a driver; none is available in this environment.)
+func TestAttachRetriesWithoutFrags(t *testing.T) {
+	_, err := Attach(Config{Interface: "lo", Mode: "native", QueriesPerSecond: 10, Burst: 1e9, V4Bits: 24, V6Bits: 56, Ports: []uint16{53}})
+	if err == nil {
+		t.Skip("loopback accepted a native attach")
+	}
+	if errors.Is(err, os.ErrPermission) {
+		t.Skipf("no CAP_BPF/CAP_NET_ADMIN: %v", err)
+	}
+	if !strings.Contains(err.Error(), "fragment-aware") {
+		t.Fatalf("the error does not show that the retry ran: %v", err)
+	}
+}

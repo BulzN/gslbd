@@ -20,7 +20,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/miekg/dns"
 
-	"cng-gslb/internal/xdpfilter"
+	"github.com/BulzN/gslbd/internal/xdpfilter"
 )
 
 // cpuSeconds is the user+system CPU time of a process, from /proc.
@@ -100,7 +100,62 @@ func sh(t *testing.T, args ...string) string {
 // filtering upstream. One sender costs more per packet than the receiver,
 // so it can't overflow the queue on any CPU.
 func vethEnv(t *testing.T) xdpEnv {
-	const ns = "gslb-xdp"
+	ns, ipBin := newVeth(t)
+	sh(t, "ip", "addr", "add", "10.99.0.2/24", "dev", "gx0")
+	for _, a := range []string{"10.99.0.10", "10.99.0.11", "10.99.0.12", "10.99.0.13", "10.98.0.2", "10.98.0.3"} {
+		sh(t, "ip", "addr", "add", a+"/32", "dev", "gx0")
+	}
+	sh(t, "ip", "-n", ns, "addr", "add", "10.99.0.1/24", "dev", "gx1")
+	sh(t, "ip", "-n", ns, "route", "add", "10.98.0.0/24", "dev", "gx1")
+	// Replies to forged sources leave through a gateway, as on a real
+	// network: one neighbour entry, not one per forged address.
+	sh(t, "ip", "-n", ns, "route", "add", "default", "via", "10.99.0.2", "dev", "gx1")
+	return xdpEnv{
+		start:   inNS(ns, ipBin, "10.99.0.1:5353", "10.99.0.1:8080"),
+		xdp:     "xdp: {interface: gx1, mode: native, queries_per_second: 200}\n",
+		flood:   "10.99.0.%d",
+		senders: 1,
+		legit:   "10.98.0.2",
+		spoof: func(r *rand.Rand, src []byte) { // 100.64.0.0/10, a forged network per packet
+			v := r.Uint32()
+			src[0], src[1], src[2], src[3] = 100, 64|byte(v>>24)&63, byte(v>>16), byte(v)
+		},
+		cookieSrc: "10.98.0.3",
+		lost:      vethLost,
+		check:     driverMode(ns),
+	}
+}
+
+// vethEnv6 is vethEnv over IPv6 only, for traffic that exercises the
+// program's IPv6 parsing, prefix masks and cookie addresses. There is no
+// spoofed-source variant: forging IPv6 sources needs a raw IPv6 socket.
+func vethEnv6(t *testing.T) xdpEnv {
+	ns, ipBin := newVeth(t)
+	// nodad: without it an address stays tentative for about a second after
+	// it is added, and binding to it fails.
+	sh(t, "ip", "-6", "addr", "add", "fd99::2/64", "dev", "gx0", "nodad")
+	for _, a := range []string{"fd99::10", "fd99::11", "fd99::12", "fd99::13", "fd98::2", "fd98::3"} {
+		sh(t, "ip", "-6", "addr", "add", a+"/128", "dev", "gx0", "nodad")
+	}
+	sh(t, "ip", "-n", ns, "-6", "addr", "add", "fd99::1/64", "dev", "gx1", "nodad")
+	sh(t, "ip", "-n", ns, "-6", "route", "add", "fd98::/64", "dev", "gx1")
+	return xdpEnv{
+		start:     inNS(ns, ipBin, "[fd99::1]:5353", "[fd99::1]:8080"),
+		xdp:       "xdp: {interface: gx1, mode: native, queries_per_second: 200}\n",
+		flood:     "fd99::%d", // fd99::10 to ::13: one /56 and one /64
+		senders:   1,
+		legit:     "fd98::2",
+		cookieSrc: "fd98::3",
+		lost:      vethLost,
+		check:     driverMode(ns),
+	}
+}
+
+// newVeth creates the veth pair gx0 (this namespace) and gx1 (in a new
+// namespace, where gslbd runs), both up.
+func newVeth(t *testing.T) (ns, ipBin string) {
+	t.Helper()
+	ns = "gslb-xdp"
 	// Namespace teardown is asynchronous: delete the veth pair explicitly,
 	// before and after, so the next test can create it at once.
 	cleanup := func() {
@@ -111,48 +166,41 @@ func vethEnv(t *testing.T) xdpEnv {
 	sh(t, "ip", "netns", "add", ns)
 	t.Cleanup(cleanup)
 	sh(t, "ip", "link", "add", "gx0", "type", "veth", "peer", "name", "gx1", "netns", ns)
-	sh(t, "ip", "addr", "add", "10.99.0.2/24", "dev", "gx0")
-	for _, a := range []string{"10.99.0.10", "10.99.0.11", "10.99.0.12", "10.99.0.13", "10.98.0.2", "10.98.0.3"} {
-		sh(t, "ip", "addr", "add", a+"/32", "dev", "gx0")
-	}
 	sh(t, "ip", "link", "set", "gx0", "up")
-	sh(t, "ip", "-n", ns, "addr", "add", "10.99.0.1/24", "dev", "gx1")
 	sh(t, "ip", "-n", ns, "link", "set", "gx1", "up")
 	sh(t, "ip", "-n", ns, "link", "set", "lo", "up")
-	sh(t, "ip", "-n", ns, "route", "add", "10.98.0.0/24", "dev", "gx1")
-	// Replies to forged sources leave through a gateway, as on a real
-	// network: one neighbour entry, not one per forged address.
-	sh(t, "ip", "-n", ns, "route", "add", "default", "via", "10.99.0.2", "dev", "gx1")
 	ipBin, err := exec.LookPath("ip")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return xdpEnv{
-		start: func(t *testing.T, cfg string) *daemon {
-			return startDaemonAt(t, cfg, "10.99.0.1:5353", "10.99.0.1:8080", func(c *exec.Cmd) {
-				c.Path = ipBin // ip netns exec execs gslbd in place: same pid
-				c.Args = append([]string{"ip", "netns", "exec", ns}, c.Args...)
-			})
-		},
-		xdp:     "xdp: {interface: gx1, mode: native, queries_per_second: 200}\n",
-		flood:   "10.99.0.%d",
-		senders: 1,
-		legit:   "10.98.0.2",
-		spoof: func(r *rand.Rand, src []byte) { // 100.64.0.0/10, a forged network per packet
-			v := r.Uint32()
-			src[0], src[1], src[2], src[3] = 100, 64|byte(v>>24)&63, byte(v>>16), byte(v)
-		},
-		cookieSrc: "10.98.0.3",
-		lost: func() uint64 {
-			raw, _ := os.ReadFile("/sys/class/net/gx0/statistics/tx_dropped")
-			n, _ := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
-			return n
-		},
-		check: func(t *testing.T) {
-			if out := sh(t, "ip", "-n", ns, "link", "show", "gx1"); !strings.Contains(out, "xdp ") || strings.Contains(out, "xdpgeneric") {
-				t.Fatalf("not attached in driver mode:\n%s", out)
-			}
-		},
+	return ns, ipBin
+}
+
+// inNS starts gslbd inside the namespace. `ip netns exec` execs the daemon
+// in place, so the process id is the daemon's.
+func inNS(ns, ipBin, dnsAddr, adminAddr string) func(*testing.T, string) *daemon {
+	return func(t *testing.T, cfg string) *daemon {
+		return startDaemonAt(t, cfg, dnsAddr, adminAddr, func(c *exec.Cmd) {
+			c.Path = ipBin
+			c.Args = append([]string{"ip", "netns", "exec", ns}, c.Args...)
+		})
+	}
+}
+
+// vethLost counts packets the veth dropped before the program ran.
+func vethLost() uint64 {
+	raw, _ := os.ReadFile("/sys/class/net/gx0/statistics/tx_dropped")
+	n, _ := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	return n
+}
+
+// driverMode fails the test unless the program is attached in driver mode,
+// so a silent fallback to generic mode cannot pass for a native run.
+func driverMode(ns string) func(*testing.T) {
+	return func(t *testing.T) {
+		if out := sh(t, "ip", "-n", ns, "link", "show", "gx1"); !strings.Contains(out, "xdp ") || strings.Contains(out, "xdpgeneric") {
+			t.Fatalf("not attached in driver mode:\n%s", out)
+		}
 	}
 }
 

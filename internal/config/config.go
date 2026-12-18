@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BulzN/gslbd/internal/qos"
+
 	"gopkg.in/yaml.v3"
 )
 
@@ -54,8 +56,9 @@ type DNS struct {
 	MaxTCPConns          int      `yaml:"max_tcp_conns"`
 	MaxTCPConnsPerSource int      `yaml:"max_tcp_conns_per_source"`
 	TCPIdleTimeout       Duration `yaml:"tcp_idle_timeout"`
-	NSID                 string   `yaml:"nsid"`          // RFC 5001; empty: never sent
-	CookieSecret         string   `yaml:"cookie_secret"` // RFC 9018, 32 hex digits; empty: random
+	NSID                 string   `yaml:"nsid"`                   // RFC 5001; empty: never sent
+	CookieSecret         string   `yaml:"cookie_secret"`          // RFC 9018, 32 hex digits; empty: random
+	CookieSecretPrevious string   `yaml:"cookie_secret_previous"` // accepted during rollover; empty: none
 	// ShedAfter drops a UDP query that waited longer than this in the
 	// kernel's socket buffer: its resolver has retried already, and
 	// answering it would only deepen the backlog (CoDel's insight: control
@@ -87,12 +90,14 @@ type RateLimit struct {
 	ExemptPrefixes []netip.Prefix `yaml:"-"`
 }
 
-// XDP is the in-kernel pre-filter: a per-source-network query budget
-// enforced in the network driver, so a flood from a few networks costs
-// gslbd nothing, and DNS cookie checks so that a flood from spoofed sources
-// can be held to a budget while clients with valid cookies pass. Linux
-// only; needs CAP_BPF and CAP_NET_ADMIN, so it belongs on dedicated DNS
-// nodes, not in a restricted Kubernetes pod.
+// XDP is the in-kernel pre-filter: a per-source-network query budget, so a
+// flood from a few networks costs gslbd little, and DNS cookie checks so that
+// a flood from spoofed sources can be held to a budget while clients with
+// valid cookies pass. It runs in the driver on an interface with native XDP
+// and after the socket buffer is allocated on the others (veth, tunnels), so
+// the saving is smaller there. Linux only. Needs CAP_BPF and CAP_NET_ADMIN,
+// so it belongs on dedicated DNS nodes, not in a restricted Kubernetes pod.
+// Requirements, sizing and limits: docs/xdp.md.
 type XDP struct {
 	Interface        string   `yaml:"interface"` // empty: off
 	Mode             string   `yaml:"mode"`      // auto, native, generic
@@ -100,11 +105,17 @@ type XDP struct {
 	Burst            Duration `yaml:"burst"`
 	IPv4Prefix       int      `yaml:"ipv4_prefix"`
 	IPv6Prefix       int      `yaml:"ipv6_prefix"`
-	TableSize        int      `yaml:"table_size"`
-	Exempt           []string `yaml:"exempt"`
+	// TableSize is how many source networks are tracked. At the limit the
+	// least recently used one is evicted, and an evicted network starts again
+	// with a full burst, so eviction loosens the filter. Size it at twice the
+	// networks active within the eviction window.
+	TableSize int      `yaml:"table_size"`
+	Exempt    []string `yaml:"exempt"`
 	// UnverifiedPerCPU caps queries without a valid server cookie, per CPU
-	// that receives packets (total: at most this times the number of
-	// receive queues); 0: no cap.
+	// that receives packets. The total admitted is this rate times the number
+	// of CPUs that receive such traffic: even over Q queues, set it to the
+	// wanted total divided by Q. Uneven spread admits less than the total.
+	// 0: no cap.
 	UnverifiedPerCPU float64 `yaml:"unverified_queries_per_second_per_cpu"`
 
 	ExemptPrefixes []netip.Prefix `yaml:"-"`
@@ -120,12 +131,21 @@ type Lifecycle struct {
 	// content changes (Kubernetes ConfigMap updates, which send no signal).
 	// 0 disables.
 	WatchInterval Duration `yaml:"watch_interval"`
+	// PinsFile keeps the operator's backend pins (PUT /api/v1/pins) across
+	// restarts and upgrades. Empty: pins live in memory and a restart
+	// clears them. The directory must be writable by gslbd.
+	PinsFile string `yaml:"pins_file"`
 }
 
 // Health tunes the health checker as a whole.
 type Health struct {
 	MaxInFlight int      `yaml:"max_in_flight"` // concurrent probes, all targets
 	StartupWait Duration `yaml:"startup_wait"`  // max wait for the first probe round
+	// Peers are other gslbd admin URLs. A checked backend is withdrawn only
+	// when a strict majority of vantages (this process plus every peer,
+	// silent peers abstaining) report it down. Empty: the local probe is
+	// the only vote.
+	Peers []string `yaml:"peers"`
 }
 
 // Region is a set of client networks and, in order, the regions its clients
@@ -174,18 +194,43 @@ type ZoneDNSSEC struct {
 
 // Check is a named health check template referenced by domains.
 type Check struct {
-	Type          string   `yaml:"type"` // tcp, http, https
-	Port          uint16   `yaml:"port"` // 0: use the backend port
-	Path          string   `yaml:"path"`
-	Host          string   `yaml:"host"`   // Host header and TLS server name
-	Expect        string   `yaml:"expect"` // status range, e.g. "200-299"
-	Interval      Duration `yaml:"interval"`
-	Timeout       Duration `yaml:"timeout"`
-	Rise          int      `yaml:"rise"`
-	Fall          int      `yaml:"fall"`
-	TLSSkipVerify bool     `yaml:"tls_skip_verify"`
+	Type     string   `yaml:"type"` // tcp, http, https
+	Port     uint16   `yaml:"port"` // 0: use the backend port
+	Path     string   `yaml:"path"`
+	Host     string   `yaml:"host"`   // Host header and TLS server name
+	Expect   string   `yaml:"expect"` // status range, e.g. "200-299"
+	Interval Duration `yaml:"interval"`
+	// FastInterval is the gap between probes while a backend is changing
+	// state: after the first probe against the current verdict, until the
+	// run of fall (or rise) probes completes or breaks. HAProxy's fastinter.
+	// Detection gets faster while a steady backend is probed as lazily as
+	// before. 0: always Interval.
+	FastInterval Duration `yaml:"fast_interval"`
+	Timeout      Duration `yaml:"timeout"`
+	// ExpectBody must appear in the first 4 KiB of the response (http and
+	// https), for a health endpoint that answers 200 with a body saying it
+	// is degraded. Empty: the status alone decides.
+	ExpectBody    string `yaml:"expect_body"`
+	Rise          int    `yaml:"rise"`
+	Fall          int    `yaml:"fall"`
+	TLSSkipVerify bool   `yaml:"tls_skip_verify"`
 
-	ExpectLo, ExpectHi int `yaml:"-"` // parsed from Expect
+	// Detector turns failed probes into a down verdict. "consecutive" (the
+	// default) goes down after fall failures in a row, which finds a backend
+	// that is dead and misses one that only drops part of its requests.
+	// "cusum" is Page's CUSUM (internal/qos): it weighs every probe by how
+	// much more likely it is under a failing backend than under a healthy
+	// one, so it finds a backend that loses FailedLoss of its probes about as
+	// fast as a dead one, and never mistakes a healthy one (HealthyLoss) more
+	// often than FalseDownEvery. It replaces fall, which then must not be set.
+	Detector       string   `yaml:"detector"`
+	HealthyLoss    float64  `yaml:"healthy_loss"`     // cusum, loss of a healthy backend's probes, default 0.01
+	FailedLoss     float64  `yaml:"failed_loss"`      // cusum, loss at which it must go down, default 0.25
+	FalseDownEvery Duration `yaml:"false_down_every"` // cusum, wanted time between wrong downs, default 24h
+
+	ExpectLo, ExpectHi int       `yaml:"-"` // parsed from Expect
+	Cusum              qos.Cusum `yaml:"-"` // with the cusum detector, from the three fields above
+	fallSet            bool      // fall was written in the file
 }
 
 // Domain is a GSLB name and the backends it answers with.
@@ -208,9 +253,11 @@ type Domain struct {
 	// of a mostly-dead site are not handed all of its traffic. Default 0.5;
 	// 0 disables.
 	UpThreshold *float64 `yaml:"up_threshold"`
-	// Rampup is slow start: after a backend comes up, its weight grows
-	// linearly from 1 to its configured weight over this long (Vinyl's
-	// shard director). 0 disables.
+	// Rampup is slow start: after a backend comes up, its share of the
+	// answers grows linearly from 0 to its full share over this long, and
+	// the backends that are not ramping split the rest by weight (Vinyl's
+	// shard director). Resolvers cache an answer for the TTL, so set it to
+	// several TTLs, gslbd -check warns below three. 0 disables.
 	Rampup Duration `yaml:"rampup"`
 	// Warmup is the share of answers (0..0.5) given to the next priority
 	// while the preferred one is healthy, so a standby site is warm when
@@ -361,6 +408,19 @@ func (c *Config) applyDefaults() {
 		setDefault(&ch.Expect, "200-399")
 		setDefault(&ch.Interval, Duration(5*time.Second))
 		setDefault(&ch.Timeout, Duration(2*time.Second))
+		ch.fallSet = ch.Fall != 0
+		setDefault(&ch.Detector, "consecutive")
+		if ch.Detector == "cusum" {
+			setDefault(&ch.HealthyLoss, 0.01)
+			setDefault(&ch.FailedLoss, 0.25)
+			setDefault(&ch.FalseDownEvery, Duration(24*time.Hour))
+			// A backend that loses FailedLoss of its probes passes a run of
+			// rise successes by luck with probability (1-FailedLoss)^rise. Ten
+			// percent is the default risk, so it is not trusted back at once.
+			if ch.Rise == 0 && ch.FailedLoss > 0 && ch.FailedLoss < 1 {
+				ch.Rise = int(math.Ceil(math.Log(0.1) / math.Log(1-ch.FailedLoss)))
+			}
+		}
 		setDefault(&ch.Rise, 2)
 		setDefault(&ch.Fall, 3)
 		if ch.Type == "http" || ch.Type == "https" {
@@ -403,6 +463,14 @@ func (c *Config) validate() error {
 	}
 	if len(c.Zones) == 0 {
 		fail("zones: at least one zone is required")
+	}
+	if c.DNS.CookieSecretPrevious != "" && c.DNS.CookieSecret == "" {
+		fail("dns.cookie_secret_previous requires dns.cookie_secret (RFC 9018 §5)")
+	}
+	for _, p := range c.Health.Peers {
+		if !strings.HasPrefix(p, "http://") && !strings.HasPrefix(p, "https://") {
+			fail("health.peers %q: must be an http(s) URL", p)
+		}
 	}
 	if e := c.Telemetry.OTLPEndpoint; e != "" && !strings.HasPrefix(e, "http://") && !strings.HasPrefix(e, "https://") {
 		fail("telemetry.otlp_endpoint %q: must be an http(s) URL", e)
@@ -518,6 +586,34 @@ func (c *Config) validateCheck(_ string, ch *Check) error {
 	}
 	if ch.Rise < 1 || ch.Fall < 1 {
 		return errors.New("rise and fall must be >= 1")
+	}
+	switch ch.Detector {
+	case "consecutive":
+		if ch.HealthyLoss != 0 || ch.FailedLoss != 0 || ch.FalseDownEvery != 0 {
+			return errors.New("healthy_loss, failed_loss and false_down_every belong to detector: cusum")
+		}
+	case "cusum":
+		if ch.fallSet {
+			return errors.New("fall belongs to the consecutive detector, the cusum is set by healthy_loss, failed_loss and false_down_every")
+		}
+		if !(ch.HealthyLoss > 0 && ch.HealthyLoss < ch.FailedLoss && ch.FailedLoss < 1) {
+			return fmt.Errorf("need 0 < healthy_loss (%v) < failed_loss (%v) < 1", ch.HealthyLoss, ch.FailedLoss)
+		}
+		if ch.FalseDownEvery.D() < 10*ch.Interval.D() {
+			return fmt.Errorf("false_down_every (%v) must be at least ten intervals (%v)", ch.FalseDownEvery.D(), 10*ch.Interval.D())
+		}
+		ch.Cusum = qos.NewCusum(ch.HealthyLoss, ch.FailedLoss, float64(ch.FalseDownEvery)/float64(ch.Interval))
+	default:
+		return fmt.Errorf("detector %q: must be consecutive or cusum", ch.Detector)
+	}
+	if ch.FastInterval < 0 || ch.FastInterval > ch.Interval {
+		return fmt.Errorf("fast_interval (%v) must be between 0 and interval (%v)", ch.FastInterval.D(), ch.Interval.D())
+	}
+	if ch.ExpectBody != "" && ch.Type == "tcp" {
+		return errors.New("expect_body needs an http or https check")
+	}
+	if len(ch.ExpectBody) > 1024 {
+		return errors.New("expect_body is longer than 1024 bytes")
 	}
 	lo, hi, err := parseRange(ch.Expect)
 	if err != nil {
@@ -646,29 +742,134 @@ type CheckMath struct {
 // T_D = fall x (1.1 interval + timeout). Recovery waits at most for a
 // failing probe in flight, then rise probes: timeout + rise x 1.1 interval.
 //
-// Mistakes form a renewal process. The expected number of trials until a
-// run of k events of probability q is (q^-k - 1)/(1 - q); up -> down needs
-// fall failures (q = p), down -> up rise successes (q = 1 - p), so
-// T_MR = interval x [(p^-fall - 1)/(1-p) + ((1-p)^-rise - 1)/p] and
-// T_M  = interval x ((1-p)^-rise - 1)/p. internal/sim checks the
-// implementation against T_MR (TestFailureDetectorQoS). A k-of-n window
-// (Vinyl's window/threshold) with the same detection delay d = n-k+1 is
-// worse: about C(n,d) p^d per probe. Consecutive counts win at equal delay.
+// Mistakes form a renewal process: a false down, then a stay down until rise
+// successes in a row, then up again. internal/qos solves the chain of the
+// detector and of the loss, so the same code gives the closed form of Chen,
+// Toueg and Aguilera for independent loss (internal/sim checks the
+// implementation against it, TestFailureDetectorQoS) and the exact answer for
+// bursty loss, see Bursts. A k-of-n window (Vinyl's window/threshold) with the
+// same detection delay d = n-k+1 is worse against a backend that is dead or
+// healthy: about C(n,d) p^d per probe, against p^d for consecutive counts. A
+// backend that is neither is what the cusum detector is for, see Gray.
 func (ch Check) Math(p float64) CheckMath {
 	iv := time.Duration(float64(ch.Interval) * 1.1)
-	f, r := float64(ch.Fall), float64(ch.Rise)
+	// Probes of a dead backend that a verdict takes: fall, or the number of
+	// failures that fill the cusum from empty.
+	fails := ch.Fall
+	if ch.Detector == "cusum" {
+		fails = (ch.Cusum.H + ch.Cusum.Fail - 1) / ch.Cusum.Fail
+	}
 	m := CheckMath{
-		DetectWorst:   time.Duration(ch.Fall) * (iv + ch.Timeout.D()),
+		DetectWorst:   time.Duration(fails) * (iv + ch.Timeout.D()),
 		RecoverWorst:  ch.Timeout.D() + time.Duration(ch.Rise)*iv,
-		FalseDownProb: math.Pow(p, f),
+		FalseDownProb: math.Pow(p, float64(fails)),
+	}
+	if ch.FastInterval > 0 {
+		// The first probe of a run comes at the normal pace, the rest at
+		// the fast one. The mistake times below keep the normal pace, so
+		// with fast_interval they are estimates, not exact.
+		fiv := time.Duration(float64(ch.FastInterval) * 1.1)
+		m.DetectWorst = iv + ch.Timeout.D() + time.Duration(fails-1)*(fiv+ch.Timeout.D())
+		m.RecoverWorst = ch.Timeout.D() + iv + time.Duration(ch.Rise-1)*fiv
 	}
 	if p > 0 && p < 1 {
-		down := (math.Pow(1-p, -r) - 1) / p
-		cycle := (math.Pow(p, -f)-1)/(1-p) + down
-		m.FalseDownMTBF = time.Duration(min(float64(ch.Interval)*cycle, float64(math.MaxInt64)))
-		m.MistakeTime = time.Duration(float64(ch.Interval) * down)
+		m.FalseDownMTBF, m.MistakeTime = ch.mistakes(qos.Independent(p))
+		if ch.Detector == "cusum" {
+			m.FalseDownProb = 1 / ch.Cusum.ToAlarm(qos.Independent(p))
+		}
 	}
 	return m
+}
+
+// mistakes returns the mean time between false downs and how long each lasts,
+// for a healthy backend whose probes are lost as g, at the normal pace.
+func (ch Check) mistakes(g qos.Gilbert) (between, lasts time.Duration) {
+	up := g.ToFall(ch.Fall)
+	if ch.Detector == "cusum" {
+		up = ch.Cusum.ToAlarm(g)
+	}
+	down := g.ToRise(ch.Rise)
+	probes := func(n float64) time.Duration {
+		return time.Duration(min(float64(ch.Interval)*n, float64(math.MaxInt64)))
+	}
+	return probes(up + down), probes(down)
+}
+
+// BurstRow is the time between false downs when the loss comes in bursts.
+type BurstRow struct {
+	Burst   float64       // mean run of failed probes
+	Between time.Duration // mean time between false downs
+	Lasts   time.Duration // mean time a falsely downed backend stays down
+}
+
+// Bursts is Math for loss that comes in bursts, which is how the loss of
+// probes really behaves (Yajnik et al., INFOCOM 1999): a pause, a route flap
+// or a full queue lasts longer than one probe interval. The mean loss is p, as
+// in Math, and the rows have the mean burst lengths in probes that the caller
+// asks for, after the independent case. For a backend that is healthy a burst
+// is a transient outage: the longer one outlasts fall probes (or fills the
+// cusum), the more often it is mistaken for a failure.
+func (ch Check) Bursts(p float64, bursts ...float64) []BurstRow {
+	rows := make([]BurstRow, 0, len(bursts)+1)
+	for _, b := range append([]float64{1 / (1 - p)}, bursts...) {
+		between, lasts := ch.mistakes(qos.NewGilbert(p, b))
+		rows = append(rows, BurstRow{Burst: b, Between: between, Lasts: lasts})
+	}
+	return rows
+}
+
+// GrayRow is what the detector does with a backend that loses part of its
+// probes, which is neither dead nor healthy.
+type GrayRow struct {
+	Loss   float64       // share of probes that fail
+	Found  time.Duration // mean time until it is marked down, from a good start
+	Served float64       // share of the time it is up and so answered, over many cycles
+}
+
+// Gray rates the detector against partial failure, with independent loss at
+// each rate in losses. A detector that cannot see such a backend keeps it up,
+// and a share of the clients answered with it fail.
+func (ch Check) Gray(losses ...float64) []GrayRow {
+	rows := make([]GrayRow, 0, len(losses))
+	for _, q := range losses {
+		g := qos.Independent(q)
+		up := g.ToFall(ch.Fall)
+		served := qos.DutyConsecutive(g, ch.Rise, ch.Fall)
+		if ch.Detector == "cusum" {
+			up = ch.Cusum.ToAlarm(g)
+			served = ch.Cusum.Duty(g, ch.Rise)
+		}
+		rows = append(rows, GrayRow{Loss: q, Found: time.Duration(min(float64(ch.Interval)*up, float64(math.MaxInt64))), Served: served})
+	}
+	return rows
+}
+
+// ClientVisible is what a client of the domain sees in the worst case, which
+// is more than what the health check says. A resolver keeps an answer for the
+// TTL, so after a backend dies it can still hand out its address for the
+// detection time plus the TTL. After a backend recovers it takes the recovery
+// time, then rampup, then the TTL to reach its full share. ok is false for a
+// domain with no health check, which never changes its answers by itself.
+func (c *Config) ClientVisible(d *Domain, p float64) (gone, back time.Duration, ok bool) {
+	ch, found := c.Checks[d.Check]
+	if !found {
+		return 0, 0, false
+	}
+	m, ttl := ch.Math(p), time.Duration(d.TTL)*time.Second
+	return m.DetectWorst + ttl, m.RecoverWorst + d.Rampup.D() + ttl, true
+}
+
+// Advice lists settings that are valid but do not do what they seem to.
+func (c *Config) Advice() []string {
+	var out []string
+	for i := range c.Domains {
+		d := &c.Domains[i]
+		if ttl := time.Duration(d.TTL) * time.Second; d.Rampup > 0 && d.Rampup.D() < 3*ttl {
+			out = append(out, fmt.Sprintf("domain %s: rampup %v is under three TTLs (%v). A resolver keeps an answer for the TTL, so clients see the ramp as one step. Use at least %v.",
+				d.Name, d.Rampup.D(), ttl, 3*ttl))
+		}
+	}
+	return out
 }
 
 // DNSPorts returns the distinct ports of listen.dns (at most 4).

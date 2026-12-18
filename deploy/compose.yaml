@@ -1,0 +1,15 @@
+# One container. Port 53 on the host is 5353 in the image, so the
+# container keeps every capability dropped. This file is not a Swarm stack.
+services:
+  gslbd:
+    image: gslbd:dev
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "65532:65532"
+    ports:
+      - "53:5353/udp"
+      - "53:5353/tcp"
+      - "127.0.0.1:9353:9353/tcp"

@@ -2,14 +2,28 @@ package sim
 
 import (
 	"net/http"
+	"sync"
 	"sync/atomic"
+
+	"github.com/BulzN/gslbd/internal/qos"
 )
 
-// countingHandler answers 500 with probability p and counts requests.
-func countingHandler(n *atomic.Int64, w *world, p float64) http.Handler {
+// gilbertHandler answers 500 while the Gilbert channel g is in its bad state,
+// moving the channel once per request, and counts requests.
+func gilbertHandler(n *atomic.Int64, w *world, g qos.Gilbert) http.Handler {
+	var mu sync.Mutex
+	bad := false
 	return http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 		n.Add(1)
-		if w.float() < p {
+		mu.Lock()
+		if bad {
+			bad = w.float() >= g.B
+		} else {
+			bad = w.float() < g.A
+		}
+		lose := bad
+		mu.Unlock()
+		if lose {
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
 		}

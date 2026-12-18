@@ -207,7 +207,7 @@ func TestLiveness(t *testing.T) {
 // in false alarms.
 func TestCheckMath(t *testing.T) {
 	cfg := t.TempDir() + "/c.yaml"
-	if err := os.WriteFile(cfg, []byte(zone+"checks: {web: {type: tcp, interval: 1s, timeout: 500ms, rise: 2, fall: 3}}\ndomains: [{name: a.gslb.test, check: web, backends: [{addr: 192.0.2.1, port: 80}]}]\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfg, []byte(zone+"checks: {web: {type: tcp, interval: 1s, timeout: 500ms, rise: 2, fall: 3}}\ndomains: [{name: a.gslb.test, ttl: 20, rampup: 30s, check: web, backends: [{addr: 192.0.2.1, port: 80}]}]\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	out, err := exec.Command(gslbdBin, "-check", "-config", cfg).CombinedOutput()
@@ -216,16 +216,23 @@ func TestCheckMath(t *testing.T) {
 	}
 	// T_D = 3 x (1.1 s + 0.5 s); recovery 0.5 s + 2 x 1.1 s; 0.01^3 per probe;
 	// T_MR = 1 s x [(0.01^-3 - 1)/0.99 + (0.99^-2 - 1)/0.01] = 1010100 s.
-	for _, want := range []string{"check web:", "down within 4.8s", "up within 2.7s", "p=1e-06 per probe", "once every 280h35m", "configuration ok"} {
+	// Clients: 4.8 s + ttl 20 s = 24.8 s until a dead backend is out of every
+	// cache, and 2.7 s + rampup 30 s + ttl 20 s = 52.7 s until a recovered one
+	// has its full share. The ramp is under three TTLs, so it is a warning.
+	for _, want := range []string{"check web:", "down within 4.8s", "up within 2.7s", "p=1e-06 per probe", "once every 280h35m",
+		"a dead backend for up to 24.8s", "full share after up to 52.7s",
+		"in bursts, a pause or a route flap that outlasts one probe", "(consecutive detector): a backend that is neither healthy nor dead", "is served 9", "WARNING: domain a.gslb.test: rampup 30s is under three TTLs (20s)", "configuration ok"} {
 		if !strings.Contains(string(out), want) {
 			t.Fatalf("missing %q in:\n%s", want, out)
 		}
 	}
 }
 
-// TestRampupAndWarmup: a recovered backend's share grows linearly over
-// rampup instead of jumping to full; warmup sends its share of answers to
-// the standby priority.
+// TestRampupAndWarmup: a recovered backend's share of the answers grows
+// linearly over rampup instead of jumping to full, whatever its weight
+// (weight 9 against weight 1 here, where scaling the weight by the elapsed
+// fraction would give it 78% a third of the way in, not 30%). Warmup sends
+// its share of answers to the standby priority.
 func TestRampupAndWarmup(t *testing.T) {
 	a, bk := newBackend(t, "127.0.0.81"), newBackend(t, "127.0.0.82")
 	p, s := newBackend(t, "127.0.0.83"), newBackend(t, "127.0.0.84")
@@ -238,8 +245,9 @@ func TestRampupAndWarmup(t *testing.T) {
     check: web
     warmup: 0.2
     backends: [%s, %s]
-`, a.yaml(""), bk.yaml(""), p.yaml("priority: 0"), s.yaml("priority: 1")))
+`, a.yaml("weight: 1"), bk.yaml("weight: 9"), p.yaml("priority: 0"), s.yaml("priority: 1")))
 
+	born := time.Now()
 	warm := d.answerSet(2000, func() *dns.Msg { return q("warm.gslb.test", dns.TypeA) })
 	if share := float64(warm[s.IP]) / 2000; share < 0.15 || share > 0.25 {
 		t.Fatalf("warmup 0.2: standby share %.3f (%v)", share, warm)
@@ -247,16 +255,28 @@ func TestRampupAndWarmup(t *testing.T) {
 
 	ramp := func() *dns.Msg { return q("ramp.gslb.test", dns.TypeA) }
 	d.waitAnswers(5*time.Second, ramp, a.IP, bk.IP)
+	// Every backend ramps after a start. Let the first one settle, so the
+	// recovering one below is the only one ramping.
+	time.Sleep(max(0, 3300*time.Millisecond-time.Since(born)))
 	bk.setStatus(http.StatusServiceUnavailable)
 	d.waitAnswers(5*time.Second, ramp, a.IP)
 	bk.setStatus(http.StatusOK)
 	d.waitUp(5*time.Second, true, bk.IP) // rampup starts now
+	start := time.Now()
 	early := d.answerSet(400, ramp)[bk.IP]
-	time.Sleep(3200 * time.Millisecond) // past rampup
+	time.Sleep(max(0, 1200*time.Millisecond-time.Since(start)))
+	mid := d.answerSet(300, ramp)[bk.IP]                        // about 40 to 60% of the way through rampup
+	time.Sleep(max(0, 3300*time.Millisecond-time.Since(start))) // past rampup
 	late := d.answerSet(400, ramp)[bk.IP]
-	t.Logf("recovered backend share: first ~0.3s of rampup %.1f%%, after rampup %.1f%%", float64(early)/4, float64(late)/4)
-	if early > 120 || late < 140 || late > 260 {
-		t.Fatalf("rampup: early %d/400 (want << 200), late %d/400 (want ~200)", early, late)
+	t.Logf("weight 9 of 10, share of answers: first ~0.3s of rampup %.1f%%, middle %.1f%%, after rampup %.1f%%", float64(early)/4, float64(mid)/3, float64(late)/4)
+	if early > 100 {
+		t.Fatalf("rampup: early %d/400, want a small share", early)
+	}
+	if share := float64(mid) / 300; share < 0.2 || share > 0.65 {
+		t.Fatalf("rampup: middle share %.2f, want about 0.9 x 0.5 = 0.45 (0.78+ if only the weight were scaled)", share)
+	}
+	if late < 320 || late > 395 {
+		t.Fatalf("rampup: late %d/400, want about 360", late)
 	}
 	d.stop(5 * time.Second)
 }

@@ -21,12 +21,13 @@ import (
 
 	"github.com/miekg/dns"
 
-	"cng-gslb/internal/config"
-	"cng-gslb/internal/dnssec"
-	"cng-gslb/internal/dnsserver"
-	"cng-gslb/internal/health"
-	"cng-gslb/internal/rrl"
-	"cng-gslb/internal/state"
+	"github.com/BulzN/gslbd/internal/config"
+	"github.com/BulzN/gslbd/internal/dnssec"
+	"github.com/BulzN/gslbd/internal/dnsserver"
+	"github.com/BulzN/gslbd/internal/health"
+	"github.com/BulzN/gslbd/internal/qos"
+	"github.com/BulzN/gslbd/internal/rrl"
+	"github.com/BulzN/gslbd/internal/state"
 )
 
 // Options of one run.
@@ -703,20 +704,44 @@ func KeyDir(base string, seed uint64) (string, error) {
 type QoS struct {
 	Probes     int `json:"probes"`
 	FalseDowns int `json:"false_downs"`
+	Samples    int `json:"samples"`    // looks at the verdict, evenly spaced
+	UpSamples  int `json:"up_samples"` // of them, with the verdict up
+}
+
+// QoSOptions describe a failure-detector measurement.
+type QoSOptions struct {
+	Loss, Burst float64 // mean loss of the probes, and mean burst; Burst 0: independent
+	Rise, Fall  int
+	Cusum       bool    // the cusum detector, with the three values below
+	Healthy     float64 // loss of a healthy backend, for the cusum
+	Failed      float64 // loss to find, for the cusum
+	Every       time.Duration
+	Duration    time.Duration
 }
 
 // RunQoS measures the health checker as a failure detector: one backend
-// that is up but fails each probe independently with probability p, probed
-// for the given virtual duration; it counts the false "down" transitions.
-// The host compares the count with the closed form (see dst_test.go).
-func RunQoS(seed uint64, p float64, rise, fall int, d time.Duration) QoS {
+// that is up but loses probes as a Gilbert channel (independently when Burst
+// is 0), probed for the given virtual duration. It counts the false "down"
+// transitions and how often the verdict was up. The host compares both with
+// the chains of internal/qos (see dst_test.go).
+func RunQoS(seed uint64, o QoSOptions) QoS {
 	w := newWorld(seed, 0, timeout, func(string, ...any) {})
 	b := w.addBackend("10.0.0.1", 1, 0, time.Now())
 	var probes atomic.Int64
-	b.srv.Handler = countingHandler(&probes, w, p)
+	g := qos.Independent(o.Loss)
+	if o.Burst > 0 {
+		g = qos.NewGilbert(o.Loss, o.Burst)
+	}
+	b.srv.Handler = gilbertHandler(&probes, w, g)
+	detector := ""
+	if o.Cusum {
+		detector = fmt.Sprintf(", detector: cusum, healthy_loss: %v, failed_loss: %v, false_down_every: %v", o.Healthy, o.Failed, o.Every)
+	} else {
+		detector = fmt.Sprintf(", fall: %d", o.Fall)
+	}
 	cfg, err := config.Parse(fmt.Appendf(nil, "zones: [{name: gslb.test, ns: [ns1.example.net, ns2.example.net]}]\n"+
-		"checks: {web: {type: http, path: /h, interval: %v, timeout: %v, rise: %d, fall: %d}}\n"+
-		"domains: [{name: app.gslb.test, check: web, backends: [{addr: 10.0.0.1, port: 80}]}]\n", interval, timeout, rise, fall))
+		"checks: {web: {type: http, path: /h, interval: %v, timeout: %v, rise: %d%s}}\n"+
+		"domains: [{name: app.gslb.test, check: web, backends: [{addr: 10.0.0.1, port: 80}]}]\n", interval, timeout, o.Rise, detector))
 	if err != nil {
 		panic(err)
 	}
@@ -727,17 +752,24 @@ func RunQoS(seed uint64, p float64, rise, fall int, d time.Duration) QoS {
 	for _, s := range statuses {
 		st = s
 	}
-	downs, prev := 0, true
-	for end := time.Now().Add(d); time.Now().Before(end); {
+	var res QoS
+	prev := true
+	for end := time.Now().Add(o.Duration); time.Now().Before(end); {
 		time.Sleep(50 * time.Millisecond) // well under the 1 s interval: no transition is missed
-		if up := st.Up(); up != prev {
+		up := st.Up()
+		res.Samples++
+		if up {
+			res.UpSamples++
+		}
+		if up != prev {
 			if !up {
-				downs++
+				res.FalseDowns++
 			}
 			prev = up
 		}
 	}
 	c.Close()
 	w.closeAll()
-	return QoS{Probes: int(probes.Load()), FalseDowns: downs}
+	res.Probes = int(probes.Load())
+	return res
 }

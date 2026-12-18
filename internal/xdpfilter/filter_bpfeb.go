@@ -39,15 +39,20 @@ type filterSettings struct {
 	UvPeriodNs   uint64
 	UvBurstNs    uint64
 	WallOffsetNs int64
-	Secret       [16]uint8
+	K0           uint64
+	K1           uint64
+	Pk0          uint64
+	Pk1          uint64
+	V6MaskHi     uint64
+	V6MaskLo     uint64
 	V4Mask       uint32
-	V6Bytes      uint32
-	V6Tail       uint8
 	L3           uint8
 	Cookies      uint8
-	Pad          uint8
+	HasPrev      uint8
+	Pad8         uint8
 	Ports        [4]uint16
-	_            [4]byte
+	Pad          uint16
+	_            [6]byte
 }
 
 // Names of all BPF objects in the ELF.

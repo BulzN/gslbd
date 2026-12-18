@@ -15,11 +15,11 @@ import (
 
 	"github.com/miekg/dns"
 
-	"cng-gslb/internal/config"
-	"cng-gslb/internal/health"
-	"cng-gslb/internal/querylog"
-	"cng-gslb/internal/rrl"
-	"cng-gslb/internal/state"
+	"github.com/BulzN/gslbd/internal/config"
+	"github.com/BulzN/gslbd/internal/health"
+	"github.com/BulzN/gslbd/internal/querylog"
+	"github.com/BulzN/gslbd/internal/rrl"
+	"github.com/BulzN/gslbd/internal/state"
 )
 
 // testSecret is the RFC 9018 cookie secret of test servers.
@@ -158,6 +158,63 @@ func newQuery(name string, qtype uint16) *dns.Msg {
 	m.SetQuestion(name, qtype)
 	m.RecursionDesired = false
 	return m
+}
+
+func zoneVersion(t *testing.T, r *dns.Msg) []byte {
+	t.Helper()
+	opt := r.IsEdns0()
+	if opt == nil {
+		t.Fatal("no OPT")
+	}
+	var got []byte
+	for _, o := range opt.Option {
+		l, ok := o.(*dns.EDNS0_LOCAL)
+		if ok && l.Code == 19 {
+			if got != nil {
+				t.Fatal("two ZONEVERSION options")
+			}
+			got = l.Data
+		}
+	}
+	return got
+}
+
+func TestZoneVersion(t *testing.T) {
+	f := newFixture(t, strings.Replace(testConfig, "ttl: 3600", "ttl: 3600\n    serial: 2023073001", 1))
+	ask := func(name string, data []byte, n int) *dns.Msg {
+		t.Helper()
+		q := newQuery(name, dns.TypeA)
+		q.SetEdns0(1232, false)
+		for range n {
+			q.IsEdns0().Option = append(q.IsEdns0().Option, &dns.EDNS0_LOCAL{Code: 19, Data: data})
+		}
+		return f.exchange(t, q, false)
+	}
+	r := ask("app.gslb.example.com.", nil, 1)
+	wantRcode(t, r, dns.RcodeSuccess, true)
+	if got := hex.EncodeToString(zoneVersion(t, r)); got != "03007895a4e9" {
+		t.Fatalf("ZONEVERSION %s, want 03007895a4e9 (3 labels, SOA-SERIAL 2023073001)", got)
+	}
+	r = ask("missing.gslb.example.com.", nil, 1)
+	wantRcode(t, r, dns.RcodeNameError, true)
+	if got := hex.EncodeToString(zoneVersion(t, r)); got != "03007895a4e9" {
+		t.Fatalf("NXDOMAIN ZONEVERSION %s", got)
+	}
+	r = ask("app.gslb.example.com.", nil, 0)
+	if zoneVersion(t, r) != nil {
+		t.Fatal("ZONEVERSION sent to a client that did not ask")
+	}
+	r = ask("other.example.", nil, 1)
+	wantRcode(t, r, dns.RcodeRefused, false)
+	if zoneVersion(t, r) != nil {
+		t.Fatal("ZONEVERSION on a name outside the zones")
+	}
+	if r := ask("app.gslb.example.com.", []byte{1}, 1); r.Rcode != dns.RcodeFormatError {
+		t.Fatalf("non-empty ZONEVERSION: %s", dns.RcodeToString[r.Rcode])
+	}
+	if r := ask("app.gslb.example.com.", nil, 2); r.Rcode != dns.RcodeFormatError {
+		t.Fatalf("two ZONEVERSION options: %s", dns.RcodeToString[r.Rcode])
+	}
 }
 
 func wantRcode(t *testing.T, r *dns.Msg, rcode int, aa bool) {
