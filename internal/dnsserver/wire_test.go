@@ -168,12 +168,20 @@ func zoneVersion(t *testing.T, r *dns.Msg) []byte {
 	}
 	var got []byte
 	for _, o := range opt.Option {
-		l, ok := o.(*dns.EDNS0_LOCAL)
-		if ok && l.Code == 19 {
+		switch l := o.(type) {
+		case *dns.EDNS0_ZONEVERSION:
 			if got != nil {
 				t.Fatal("two ZONEVERSION options")
 			}
-			got = l.Data
+			got = append([]byte{l.LabelCount, l.Type}, l.Version...)
+		case *dns.EDNS0_LOCAL:
+			if l.Code != dns.EDNS0ZONEVERSION {
+				continue
+			}
+			if got != nil {
+				t.Fatal("two ZONEVERSION options")
+			}
+			got = append([]byte(nil), l.Data...)
 		}
 	}
 	return got
