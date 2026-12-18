@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -370,7 +371,8 @@ func (d *daemon) activate(cfg *config.Config, id uint64) (<-chan struct{}, error
 			"probes_in_flight_worst_case", int(l+0.5), "max_in_flight", m)
 	}
 	for _, a := range cfg.Advice() {
-		d.log.Warn(a)
+		// Quote so a newline in operator configuration cannot forge a second log line.
+		d.log.Warn("configuration advice", "detail", strconv.Quote(a)) //nolint:gosec // G706, operator configuration, quoted
 	}
 	statuses, ready := d.checker.Sync(state.Targets(cfg))
 	on := len(cfg.Health.Peers) > 0

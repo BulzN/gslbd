@@ -18,7 +18,7 @@ Only the latest release receives security fixes.
 
 ## Scope
 
-gslbd is an authoritative DNS server. The following are in scope: crashes or
+gslbd is an authoritative DNS server. The following are in scope, crashes or
 hangs from crafted packets, cache or cookie bypass, rate limit bypass,
 amplification beyond what the documentation states, DNSSEC signing or key
 handling errors, and admin API authentication problems. The XDP filter limits

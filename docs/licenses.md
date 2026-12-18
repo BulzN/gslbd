@@ -17,7 +17,7 @@ than the AGPL, and then nobody could tell which terms apply.
 The AGPL is a copyleft license, like the GNU GPL, with one addition that
 matters for a DNS server. Section 13 says that if you modify the program
 and let other people interact with it over a network, you must offer those
-people the source of your version. In short:
+people the source of your version. In short.
 
 1. A person may run `gslbd` unmodified for any purpose, without sharing anything.
 2. A person may modify it for private use, without sharing anything, as long as nobody else interacts with it over a network.

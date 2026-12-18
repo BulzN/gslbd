@@ -5,7 +5,7 @@ A change is easier to review when the tests have already been run. Run
 unit tests, the deterministic simulation and the end to end suites. The
 Linux suites run in a container, so Docker is the only extra requirement.
 
-Rules the project keeps:
+Rules the project keeps.
 
 - A feature is not done until a test drives the real binary (see `e2e/`).
 - Keep it simple. Do not add configuration or code for a case nobody has.
