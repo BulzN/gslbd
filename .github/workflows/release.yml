@@ -1,0 +1,121 @@
+name: release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      minor: ${{ steps.ver.outputs.minor }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: ver
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "minor=${version%.*}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/s390x
+          provenance: false
+          sbom: false
+          push: true
+          build-args: VERSION=${{ github.ref_name }}
+          tags: |
+            ghcr.io/bulzn/gslbd:${{ steps.ver.outputs.version }}
+            ghcr.io/bulzn/gslbd:${{ steps.ver.outputs.minor }}
+      - name: Make the package public
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method PATCH /user/packages/container/gslbd -f visibility=public \
+            || echo "could not change package visibility, the binaries job still pulls with this token"
+
+  binaries:
+    needs: image
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [amd64, arm64, s390x]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Copy the binary out of the image
+        env:
+          VERSION: ${{ needs.image.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          image="ghcr.io/bulzn/gslbd:${VERSION}"
+          docker pull --platform "linux/${ARCH}" "$image"
+          id=$(docker create --platform "linux/${ARCH}" "$image")
+          docker cp "$id:/gslbd" ./gslbd
+          docker rm "$id"
+          go version -m ./gslbd | tee buildinfo.txt
+          id=$(tr -d '[:space:]' < scripts/fips-module)
+          grep -q "GOFIPS140=${id}" buildinfo.txt
+          if [ "$ARCH" = amd64 ]; then
+            grep -q 'GOAMD64=v1' buildinfo.txt
+          fi
+          tar -czf "gslbd_${VERSION}_linux_${ARCH}.tar.gz" gslbd LICENSE COPYRIGHT
+          sha256sum "gslbd_${VERSION}_linux_${ARCH}.tar.gz" > "gslbd_${VERSION}_linux_${ARCH}.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gslbd-${{ matrix.arch }}
+          path: |
+            gslbd_${{ needs.image.outputs.version }}_linux_${{ matrix.arch }}.tar.gz
+            gslbd_${{ needs.image.outputs.version }}_linux_${{ matrix.arch }}.sha256
+
+  publish:
+    needs: [image, binaries]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gslbd-*
+          merge-multiple: true
+          path: dist
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.image.outputs.version }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -eu
+          cd dist
+          cat ./*.sha256 > SHA256SUMS
+          cat > notes.md <<EOF
+          Static binaries for linux/amd64, linux/arm64 and linux/s390x, copied out of the image so the tarball and the container match.
+
+          The amd64 binary is GOAMD64=v1. It runs on every x86-64 host. arm64 is the v8.0 baseline. There is no libc in the binary.
+
+          Image ghcr.io/bulzn/gslbd:${VERSION}, digest ${DIGEST}. Pin that digest. ppc64le and riscv64 are not in the Red Hat base, so they are not in this release.
+          EOF
+          gh release create "v${VERSION}" ./*.tar.gz SHA256SUMS --title "v${VERSION}" --notes-file notes.md

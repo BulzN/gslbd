@@ -25,14 +25,26 @@ import (
 	"github.com/BulzN/gslbd/internal/xdpfilter"
 )
 
+// releaseVersion is set with -X by the release build. Empty for a
+// development build, which then reports the module version or a short
+// commit.
+var releaseVersion string
+
 // resource is the OpenTelemetry resource of this process.
 func resource() []telemetry.Attr {
-	version := "devel"
-	if bi, ok := debug.ReadBuildInfo(); ok {
-		version = bi.Main.Version
-		for _, s := range bi.Settings {
-			if s.Key == "vcs.revision" && len(s.Value) >= 12 {
-				version = s.Value[:12]
+	version := releaseVersion
+	if version == "" {
+		version = "devel"
+		if bi, ok := debug.ReadBuildInfo(); ok {
+			if bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+				version = bi.Main.Version
+			} else {
+				for _, s := range bi.Settings {
+					if s.Key == "vcs.revision" && len(s.Value) >= 12 {
+						version = s.Value[:12]
+						break
+					}
+				}
 			}
 		}
 	}

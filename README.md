@@ -1045,6 +1045,29 @@ the next backends by score.
 
 See [examples/gslb.yaml](examples/gslb.yaml).
 
+## Release
+
+The first public release is `v0.1.0`. Semantic versioning uses `0.1.0` for
+the first release of software that runs. `0.0.1` means the program is not
+ready to run. While the major version stays 0, the configuration and the
+metrics can still change.
+
+A tag `vX.Y.Z` on `main` is what publishes the release. The workflow builds
+one image and the binaries are copied out of that image, so the tarball and
+the container are the same program.
+
+The binary is static. `CGO_ENABLED` is 0, so there is no glibc or musl to
+match. On amd64 the build is `GOAMD64=v1`, the baseline x86-64 ABI, which
+starts on every production host. A v3 build would refuse to start on a
+host without AVX2, and the query path does not use those instructions.
+arm64 is the v8.0 baseline. s390x is the same build. The image platforms
+are `linux/amd64`, `linux/arm64` and `linux/s390x`, because those are the
+platforms in the Red Hat base. ppc64le and riscv64 are not in that base,
+so they are not published.
+
+The image is `ghcr.io/bulzn/gslbd` tagged `0.1.0` and `0.1`. Pin the digest.
+There is no `latest` tag, because a moving tag is not a version.
+
 ## Run
 
 ```sh
