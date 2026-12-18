@@ -7,7 +7,7 @@
 # links the Go Cryptographic Module v1.0.0 (GOFIPS140=v1.0.0). The required
 # build id is scripts/fips-module (CMVP certificate #5247). FIPS status
 # lives in the binary; the final image holds no other cryptography.
-FROM registry.access.redhat.com/hi/go:1.27-fips-builder@sha256:14164c3643a04ddf8bc2f1193e316d84f80d675a53894fa5fd0563253f34fb1a AS build
+FROM registry.access.redhat.com/hi/go:1.27-fips-builder@sha256:aa6169c573fe056c317ecd61cb4ca82ea4f7e8e0ef1fb6265817897249b0e95e AS build
 ARG VERSION=devel
 WORKDIR /src
 COPY go.mod go.sum ./
