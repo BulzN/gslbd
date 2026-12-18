@@ -131,10 +131,15 @@ generator to 8. Each figure is a single run.
 | CPU per query (ns) | 1204 | 1274 | 1020 | 853 | **809** | 814 |
 | queries/s | 851K | 783K | 1.00M | 1.18M | **1.27M** | 1.27M |
 
-The fit is $`C(B) = a + b/B`$, with $`a \approx 800`$ ns of per-packet kernel work and
-b ≈ 400 ns per syscall pair. netmap's paper measured the same per-call cost
-(b ≈ 390 ns). Batch 64 is on the floor, so batching is finished. Pinned to a
-single core, gslbd was saturated at **1.18M queries/s** (850 ns per query).
+$`a`$ is about 800 ns of per-packet kernel work, and $`b`$ is about
+400 ns per syscall pair. netmap's paper measured about 390 ns for the
+same per-call cost. Batch 64 is on the floor, so batching is finished.
+Pinned to a single core, gslbd was saturated at **1.18M queries/s**
+(850 ns per query).
+
+```math
+C(B) = a + \frac{b}{B}
+```
 With 2–5 cores, gslbd sat at about 50% CPU, so the load generator was the
 limit. Measuring scaling across cores needs separate machines.
 
@@ -539,8 +544,13 @@ for every request.
 - **Shard director `rampup` → `rampup`.** After recovery, a backend's share
   of the answers grows linearly from 0 to its full share, and the backends
   that are not ramping split the rest by weight. Scaling only the weight is
-  not linear in share. A weight 9 backend next to a weight 1 peer would hold
-  47% of the answers a tenth of the way in, instead of 9%.
+  not linear in share. A weight 9 backend next to a weight 1 peer, a tenth
+  of the way through rampup, holds the share below, which is 47 percent,
+  not 9 percent.
+
+```math
+\frac{0.1 \cdot 9}{0.1 \cdot 9 + 1} = 0.47
+```
 - **Shard director `warmup` → `warmup`.** A share of answers goes to the
   next priority, so the standby site is never cold when it has to take over.
 - **The manager pinging its child → `/healthz`.** The liveness check sends a
@@ -552,11 +562,24 @@ for every request.
 
 **Rejected, with the math.** the probe model where a backend is healthy if
 at least `threshold` of the last `window` probes succeeded (defaults 8, 3,
-initial 2, interval 5 s). Give both models the same detection delay
-d = n−k+1 and a per-probe loss rate p.
+initial 2, interval 5 s). Give both models the same detection delay and the
+same per-probe loss rate $`p`$.
 
-- k-of-n falsely marks a healthy backend down with probability ≈ C(n,d)·pᵈ
-- our consecutive `fall` counter does so with probability pᵈ
+```math
+d = n - k + 1
+```
+
+A k-of-n window marks a healthy backend down with about this probability.
+The consecutive `fall` counter, which is what gslbd uses, marks it down
+with the smaller one.
+
+```math
+\binom{n}{d} p^{d}
+```
+
+```math
+p^{d}
+```
 
 So at equal speed the consecutive counter has fewer false alarms. Vinyl's
 defaults also take 30 s to detect a dead backend, which is too slow for a
@@ -603,27 +626,166 @@ crash risk for no new capability. What VCL gets right, gslbd now does.
 
 ## Mathematics
 
-Each formula is listed with where it is used and its cost. Formulas without
-a code location are on the roadmap. Sources are listed in [References](#references).
+The table names where each result is used. The equations are underneath
+it, because that is the form GitHub actually draws. A formula with no code
+location is not in the server yet. Sources are in [References](#references).
 
-| Problem | Formula / algorithm | Where | Cost |
-|---|---|---|---|
-| Weighted pick | cumulative scan over the eligible group | `state.pickTier` | O(n), ~2 ns/backend, 0 alloc |
-| Sticky pick with minimal disruption | weighted rendezvous, $`\arg\max_i w_i/(-\ln h(k,i))`$, $`P(i)=w_i/\sum w`$. Only the failed backend's keys move [1,2]. Integer arithmetic only, $`-\ln u`$ from a 4096 entry table with interpolation, scores compared as $`w\cdot l' > w'\cdot l`$ in 128 bits | `state.pickRank`, `state.negLn` | O(n), ~8 ns/backend |
-| Large pools (>16 with affinity) | HRW-filled or Maglev table, $`M \ge 100n`$, rebuilt on health change, atomic swap [7] | roadmap | O(1) per query, O(M) per health event |
-| Slow start | share of a ramping backend $`\sigma = rw/W`$, $`r=\min(1,(t-t_{up})/\mathrm{rampup})`$, $`W`$ the weight that is up. The settled backends split $`1-\sum\sigma`$ by weight | `state.group`, `state.rampWeight` | O(1) |
-| False alarms and detection | Mean probes to a run of fall failures on a Gilbert chain with loss $`p`$ and burst length $`B`$, $`(1+A\alpha)/(A(1-B')^{\mathrm{fall}-1})`$, $`A=B'p/(1-p)`$, $`B'=1/B`$, $`\alpha=\sum_i(1-B')^i`$. Independent loss is $`(p^{-\mathrm{fall}}-1)/(1-p)`$ [59]. Detect $`\le \mathrm{fall}\cdot 1.1\cdot\mathrm{interval}+\mathrm{timeout}`$ | `qos.Gilbert`, `config.Check.Math`, `gslbd -check` | O(fall) |
-| Gray failure | Page's CUSUM [52], add $`\ln(q_1/q_0)`$ on a failure and subtract $`\ln((1-q_0)/(1-q_1))`$ on a success, floor 0, down at $`h=\ln`$ of the probes between false alarms. Lorden's bound [53], mean time to a false alarm $`\ge e^{h}`$. Fastest for that rate [54]. Integer increments, exact mean times from the Markov chain of detector and channel | `qos.Cusum`, `health.detector` | O(1) per probe. Chain solve 2H states, at check time only |
-| Probe capacity | Little's law $`L=\lambda W`$, concurrent probes $`\sum \mathrm{timeout}/\mathrm{interval}`$. When $`L>M`$, each cycle stretches to $`T\cdot\mathrm{timeout}/M`$ | `config.ProbeConcurrency`, startup warning, chaos test | O(targets) at load |
-| Latency distributions | OTLP base-2 exponential histogram, bucket $`(b^{i}, b^{i+1}]`$, $`b=2^{(2^{-\mathrm{scale}})}`$, powers of two at $`(e\ll s)-1`$. Index from exponent bits plus a 7-entry mantissa table, no log | `telemetry.bucketIndex` | O(2^scale), 3 ns per record, 0 alloc |
-| Syscall batching | $`C(B)=a+b/B`$. Best speedup $`1+b/a`$ | measured above | none |
-| Socket buffer sizing | bytes $`\ge \lambda \cdot \mathrm{stall}`$ times the skb truesize (768 B for small IPv4 packets) [27] | 4 MiB `SO_RCVBUF` covers 1M pps × ~5 ms | none |
-| Multi-vantage health | majority of $`m`$ vantage points, $`P_{\mathrm{wrong}}=\sum_{j>m/2}\binom{m}{j} q^{j}(1-q)^{m-j}`$. At $`q=1\%`$, $`3\times 10^{-4}`$ for $`m=3`$ and $`10^{-5}`$ for $`m=5`$. Route 53 instead needs more than 18% healthy, for partition safety | `health.ServingUp` | O(m) |
-| DDoS / RRL | GCRA, one TAT per key, accept if $`t \ge \mathrm{TAT}-\tau`$, then $`\mathrm{TAT}=\max(\mathrm{TAT},t)+T`$. Keys, client /24 or /56 plus name. Space-Saving top-k is not implemented. A spoofed flood is bounded by the XDP cookie check, not by another table | `rrl.Decide`, XDP filter | O(1) per packet |
-| Scaling across cores | USL $`X(N)=\lambda N/(1+\sigma(N-1)+\kappa N(N-1))`$. Linear fit $`N/C(N)-1=\kappa(N-1)^{2}+(\sigma+\kappa)(N-1)`$ | method for the real-hardware test | none |
-| Response rate limiting | GCRA as above, with RRL's debt, a limited response still adds T, capped at now + window. One table of 4-way set-associative entries. Keys hashed with per-process `maphash` (no precomputable collisions) | `rrl.Decide` | O(1). 16 B per key. 12 ns, 48 ns fully contended |
-| Why latency explodes near saturation | Kingman (G/G/1), $`E[W]\approx(\rho/(1-\rho))\cdot((c_a^{2}+c_s^{2})/2)\cdot E[S]`$. Pollaczek–Khinchine (M/G/1), $`W=\lambda E[S^{2}]/(2(1-\rho))`$. At $`\rho=0.9`$ the queue holds about 9 services, at 0.99 about 99 | capacity planned at 50%. Queue-delay histogram | none |
-| Bounding the standing queue | CoDel (Nichols & Jacobson, ACM Queue 2012), act on sojourn time, not queue length. gslbd sheds a query whose kernel-measured sojourn exceeds `shed_after`, because its resolver has already retried | `serveUDP` (SO_TIMESTAMPNS) | O(1) per packet. One clock read per batch |
+| Problem | Where | Cost |
+|---|---|---|
+| Weighted pick | `state.pickTier` | $`O(n)`$, about 2 ns per backend, 0 alloc |
+| Sticky pick | `state.pickRank`, `state.negLn` | $`O(n)`$, about 8 ns per backend |
+| Large pools, above 16 with affinity | roadmap | $`O(1)`$ per query, $`O(M)`$ per health event |
+| Slow start | `state.group`, `state.rampWeight` | $`O(1)`$ |
+| False alarms on a Gilbert channel | `qos.Gilbert`, `config.Check.Math`, `gslbd -check` | $`O(\mathrm{fall})`$ |
+| Gray failure, CUSUM | `qos.Cusum`, `health.detector` | $`O(1)`$ per probe. Chain solve of $`2H`$ states, at check time only |
+| Probe capacity | `config.ProbeConcurrency`, startup warning, chaos test | $`O(\mathrm{targets})`$ at load |
+| Latency histogram | `telemetry.bucketIndex` | $`O(2^{\mathrm{scale}})`$, 3 ns per record, 0 alloc |
+| Syscall batching | measured above | none |
+| Socket buffer sizing | 4 MiB `SO_RCVBUF` covers 1M pps for about 5 ms | none |
+| Chance a majority of vantages is wrong | `health.ServingUp` is the vote. The sum is the error probability | $`O(m)`$ |
+| DDoS and RRL | `rrl.Decide`, XDP filter | $`O(1)`$ per packet |
+| Scaling across cores | method for the real-hardware test | none |
+| Response rate limiting debt | `rrl.Decide` | $`O(1)`$. 16 B per key. 12 ns, 48 ns fully contended |
+| Queueing delay near saturation | capacity planned at 50%. Queue-delay histogram | none |
+| Standing queue bound | `serveUDP` (`SO_TIMESTAMPNS`) | $`O(1)`$ per packet. One clock read per batch |
+
+Weighted pick has no closed form. It is a cumulative scan of the eligible group.
+
+Sticky pick is weighted rendezvous. Only the failed backend's keys move [1, 2].
+$`-\ln u`$ comes from a table of 4096 entries with interpolation, and the
+comparison is done in 128-bit integers so two architectures cannot disagree
+on a rounding.
+
+```math
+i^{\star} = \arg\max_i \frac{w_i}{-\ln h(k,i)}, \qquad P(i) = \frac{w_i}{\sum_j w_j}
+```
+
+```math
+w \cdot l' > w' \cdot l
+```
+
+A precomputed table pays for itself once the pool is large. It is not built.
+
+```math
+M \ge 100\,n
+```
+
+After recovery, a ramping backend receives share $`\sigma`$, and the settled
+backends split what remains.
+
+```math
+\sigma = \frac{r\,w}{W}, \qquad r = \min\left(1, \frac{t - t_{\mathrm{up}}}{\mathrm{rampup}}\right), \qquad 1 - \sum \sigma
+```
+
+Mean probes until `fall` failures in a row, when loss is a two-state Gilbert
+channel with loss $`p`$ and mean burst length $`B`$ [59]. The second line is
+the same quantity when each probe fails on its own. Detection is bounded by
+the third line.
+
+```math
+\frac{1 + A\alpha}{A\,(1-B')^{\mathrm{fall}-1}}, \qquad A = \frac{B' p}{1-p}, \qquad B' = \frac{1}{B}, \qquad \alpha = \sum_i (1-B')^{i}
+```
+
+```math
+\frac{p^{-\mathrm{fall}} - 1}{1-p}
+```
+
+```math
+\mathrm{fall} \cdot 1.1 \cdot \mathrm{interval} + \mathrm{timeout}
+```
+
+Page's CUSUM [52] adds the first increment on a failed probe and subtracts
+the second on a success, with a floor at 0. It declares the backend down at
+threshold $`h`$. Lorden's bound [53] says the mean time to a false alarm is
+at least $`e^{h}`$ probes, and Moustakides [54] showed this test is the
+fastest one with that false-alarm rate. The increments are integers so the
+Markov chain has finitely many states and its mean times can be solved.
+
+```math
+\ln\frac{q_1}{q_0}, \qquad \ln\frac{1-q_0}{1-q_1}, \qquad h = \ln(\text{probes between false alarms}), \qquad e^{h}
+```
+
+Little's law sizes the checker. When $`L`$ exceeds the in-flight limit
+$`M`$, every cycle stretches by the second expression.
+
+```math
+L = \lambda W = \sum \frac{\mathrm{timeout}}{\mathrm{interval}}, \qquad T \cdot \frac{\mathrm{timeout}}{M}
+```
+
+The latency histogram is the OpenTelemetry base-2 exponential histogram.
+The bucket index comes from the exponent bits and a 7-entry mantissa table,
+so the path does not call a logarithm. Powers of two sit at $`(e \ll s) - 1`$.
+
+```math
+(b^{i},\, b^{i+1}], \qquad b = 2^{\,(2^{-\mathrm{scale}})}
+```
+
+Batching cannot beat the per-packet kernel cost. The best speedup over one
+packet per syscall is the second expression.
+
+```math
+C(B) = a + \frac{b}{B}, \qquad 1 + \frac{b}{a}
+```
+
+The receive buffer has to hold the packets that arrive during a stall.
+A small IPv4 datagram occupies about 768 bytes of skb.
+
+```math
+\mathrm{bytes} \ge \lambda \cdot \mathrm{stall} \cdot 768
+```
+
+If $`m`$ vantages fail independently with probability $`q`$, the chance
+that a strict majority of them is wrong is the binomial tail. At
+$`q = 0.01`$ that tail is about $`3 \times 10^{-4}`$ for three vantages
+and about $`10^{-5}`$ for five. Route 53 does not use this sum. It keeps
+an endpoint until fewer than about 18 percent of its checkers are healthy,
+so that one network partition cannot withdraw the name. gslbd's vote is
+the strict majority in `health.ServingUp`, and this sum is only the
+probability that the majority is the wrong call.
+
+```math
+P_{\mathrm{wrong}} = \sum_{j > m/2} \binom{m}{j} q^{j} (1-q)^{m-j}
+```
+
+GCRA keeps one theoretical arrival time per key. A response is within
+budget when the first comparison holds, and the key is then moved by one
+interval $`T`$. The key is the client network, a /24 or a /56, plus the
+name. Space-Saving top-k is not implemented. A spoofed flood is bounded
+by the XDP cookie check, not by another table. RRL still charges a limited
+response, and caps the debt at now plus the window.
+
+```math
+t \ge \mathrm{TAT} - \tau, \qquad \mathrm{TAT} = \max(\mathrm{TAT}, t) + T
+```
+
+The universal scalability law is how a later bare-metal run should be
+fitted. It has not been fitted, because that run has not been done.
+
+```math
+X(N) = \frac{\lambda N}{1 + \sigma(N-1) + \kappa N(N-1)}
+```
+
+```math
+\frac{N}{C(N)} - 1 = \kappa(N-1)^{2} + (\sigma+\kappa)(N-1)
+```
+
+Near saturation the wait is the queue, not the service. Kingman's
+approximation for G/G/1 is the first line. Pollaczek–Khinchine for M/G/1
+is the second. At $`\rho = 0.9`$ the queue holds about nine services, and
+at $`\rho = 0.99`$ about ninety-nine. Capacity is planned at half load
+for that reason.
+
+```math
+E[W] \approx \frac{\rho}{1-\rho} \cdot \frac{c_a^{2} + c_s^{2}}{2} \cdot E[S]
+```
+
+```math
+W = \frac{\lambda E[S^{2}]}{2(1-\rho)}
+```
+
+CoDel acts on sojourn time rather than on queue length. gslbd sheds a
+query whose kernel timestamp says it already waited longer than
+`shed_after`, because the resolver has retried by then.
 
 **Rejected.**
 
@@ -640,7 +802,7 @@ is the usual answer, and it is right for a backend that is dead. It has two
 weak points, and both were measured here before anything was changed.
 
 **Loss comes in bursts.** `gslbd -check` used to assume that each probe of a
-healthy backend fails on its own, with probability p. Real loss is not like
+healthy backend fails on its own, with probability $`p`$. Real loss is not like
 that. A garbage collection pause, a route that flaps or a full queue lasts
 longer than one probe interval, and Yajnik and others measured exactly this
 dependence in packet loss [58]. The standard model is the Gilbert channel [56,57],
@@ -678,8 +840,13 @@ checks:
 ```
 
 `fall` does not apply to it. `rise` does, and its default is nine, because a
-backend that loses a quarter of its probes passes nine in a row by luck 7.5% of
-the time. Coming back on two lucky probes would put it up again at once. The
+backend that loses a quarter of its probes passes nine in a row with probability
+
+```math
+(1 - 0.25)^{9} = 0.075
+```
+
+which is 7.5 percent of the time. Coming back on two lucky probes would put it up again at once. The
 numbers, from the exact chain and then from the checker under simulation and
 under real packet loss.
 
@@ -726,19 +893,24 @@ the measured return, are these.
    (E2E rule).
 2. **XDP for filtering (done) and AF_XDP for the data path.** The filter
    shows the order of magnitude, a flood that cost about 4 cores costs
-   0.02 CPU-s once it dies in the kernel. For the queries that remain, For DNS servers, published gains are.
-   Knot DNS 1.1 → 3.7M q/s, dnsdist 1M → 2.5M q/s with about 25% less CPU,
+   0.02 CPU-s once it dies in the kernel. For the queries that remain,
+   published numbers from other DNS servers are Knot DNS 1.1 to 3.7M q/s,
+   dnsdist 1M to 2.5M q/s with about 25% less CPU,
    and NSD 1.7× even in copy mode. That's a 2.5–3.4× multiplier.
 3. **XDP in the kernel for early filtering only** (RRL, cookies, dropping
    floods) before an skb exists, where 24 Mpps per core is possible.
    Answering queries entirely inside XDP has been tried. NLnet Labs' 2024 hot
    cache was limited by per-driver packet tailroom, so this isn't a free win.
 4. **Event-driven precomputation.** Answers change only on health or config
-   events (about 1/s), while queries arrive at 10⁶–10⁹/s. Precomputing
-   selection tables per event makes the per-query work an O(1) lookup. The
-   amortised cost per query is (tables × n × event rate) / query rate,
-   effectively zero. This is also what makes the data path simple enough
-   for AF_XDP or XDP.
+   events (about 1/s), while queries arrive at $`10^{6}`$ to $`10^{9}`$ per
+   second. Precomputing selection tables per event makes the per-query work
+   an $`O(1)`$ lookup. The amortised cost per query is the ratio below.
+   At those rates it is effectively zero, which is also what makes the
+   data path simple enough for AF_XDP or XDP.
+
+```math
+\frac{\mathrm{tables} \cdot n \cdot \mathrm{rate_{event}}}{\mathrm{rate_{query}}}
+```
 5. **Not io_uring.** Docker's default seccomp profile has blocked
    `io_uring_*` syscalls since moby PR #46762 (2023), so it can't be relied
    on in containers.
@@ -816,7 +988,7 @@ healthy backend, then fail-open.
 Rendezvous hashing was chosen over katran's Maglev on purpose. Maglev buys
 O(1) lookup for very large backend sets at packet rates, but its table has to
 be rebuilt on every health change. Rendezvous hashing evaluates live health per
-query in O(n) with n ≤ ~100, needs no table, and moves only the failed
+query in $`O(n)`$ for $`n \le 100`$, needs no table, and moves only the failed
 backend's clients. The hash depends only on the addresses, so every gslbd node
 maps a client to the same backend, whatever order the backends are listed in.
 
@@ -839,7 +1011,7 @@ clients as possible, and that is now proven by property tests
 
 Affinity has one limit that no hash can remove. The split of the answers
 follows the weights only when the client networks are many and of similar
-size. With networks that send t₁, t₂, and so on, the share of a backend has an
+size. With networks that send $`t_1, t_2, \ldots`$, the share of a backend has an
 error of about $`\sqrt{p(1-p)/N}`$, where $`N=(\sum t)^{2}/\sum t^{2}`$ is the effective number of
 networks. One public resolver without ECS that sends a quarter of the queries
 pins a quarter of the traffic to one backend. So with affinity the status API
@@ -864,7 +1036,7 @@ the hash of the address. `make determinism` runs the same vectors on amd64,
 arm64, s390x (big endian), ppc64le, riscv64 and 386 (32 bit), and all six agree.
 The integer version is also as fast or faster, 30% faster at two backends.
 
-The statistical bounds are five sigma of the binomial, so a correct
+The statistical bounds are $`5\sigma`$ of the binomial, so a correct
 implementation fails them about once in two million runs, and a broken one
 fails every time. Writing the last test found a real flaw. Extra answers used
 to be the winner's neighbours in the list, so one failure replaced both of a
