@@ -25,7 +25,7 @@ RUN sh ./scripts/fips-build.sh /out/gslbd -trimpath -buildvcs=false -ldflags="-s
 # (65532); no shell, no package manager, no libc. The process listens on
 # unprivileged ports (5353, 9353): map 53 to 5353 in the Service or with -p,
 # so the container needs no capabilities at all.
-FROM registry.access.redhat.com/hi/static@sha256:cac22d5a26d90c14801f8e48cc99dcb8a08f270cdc9ebaa205ac5b29f8a3d2fa
+FROM registry.access.redhat.com/hi/static@sha256:a40de62106cb9a119a7877dd1ebfa91ba7a3e6f1b300ee6cb299eaa48e348d3d
 ARG VERSION=devel
 COPY --from=build /out/gslbd /gslbd
 COPY deploy/container.yaml /etc/gslbd/gslb.yaml
