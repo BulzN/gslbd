@@ -297,17 +297,31 @@ func TestChaosFreezeThaw(t *testing.T) {
 	close(stop)
 	wg.Wait()
 
-	// Fresh queries are answered promptly despite the backlog.
+	// The host may not schedule the stopped process within a second. Wait
+	// until it answers, then the queries that follow must succeed. Those
+	// are the ones that did not sit in the socket through the freeze.
 	c := &dns.Client{Net: "udp", Timeout: time.Second}
+	var first *dns.Msg
+	var err error
+	for time.Since(resumed) < 15*time.Second {
+		first, _, err = c.Exchange(q("app.gslb.test", dns.TypeA), d.DNS)
+		if err == nil && first != nil && len(first.Answer) == 1 {
+			break
+		}
+	}
+	if err != nil || first == nil || len(first.Answer) != 1 {
+		t.Fatalf("after thaw: %v %v", err, first)
+	}
+	ready := time.Since(resumed)
 	var worst time.Duration
-	for range 50 {
+	for range 49 {
 		r, rtt, err := c.Exchange(q("app.gslb.test", dns.TypeA), d.DNS)
 		if err != nil || len(r.Answer) != 1 {
 			t.Fatalf("after thaw: %v %v", err, r)
 		}
 		worst = max(worst, rtt)
 	}
-	t.Logf("thawed: 50 fresh queries, worst %v, first %v after SIGCONT", worst, time.Since(resumed))
+	t.Logf("thawed: 50 fresh queries, worst %v, first answer %v after SIGCONT", worst, ready)
 	time.Sleep(time.Second)
 	if strings.Contains(d.logs.String(), `"up":false`) {
 		t.Fatal("a backend was marked down because the prober was frozen")

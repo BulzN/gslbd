@@ -255,7 +255,10 @@ func TestAnswerCounter(t *testing.T) {
 	if total < want*9/10 || total > want*11/10 {
 		t.Errorf("estimated %d answers for %d queries", total, want)
 	}
-	within(t, "sampled share of weight 3 of 4", int(bs[1].Answers()), int(total), 0.75)
+	// Answers multiplies the sample by answerSample. The binomial is over
+	// the queries that were actually counted, not over that estimate.
+	sampled := int(bs[0].picks.Load() + bs[1].picks.Load())
+	within(t, "sampled share of weight 3 of 4", int(bs[1].picks.Load()), sampled, 0.75)
 
 	plain := weighted(1, 3) // no counter
 	if (&Domain{MaxAnswers: 1, V4: plain}).Select(buf[:0], false, cs[0]); plain[0].Answers()+plain[1].Answers() != 0 {
