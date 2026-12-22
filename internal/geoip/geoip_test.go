@@ -15,13 +15,13 @@ func maxmind(country, continent string) map[string]any {
 func TestLoadAndLookup(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "test.mmdb")
 	err := geoiptest.Write(file, map[string]map[string]any{
-		"192.0.2.0/25":   maxmind("DE", "EU"),
-		"192.0.2.128/25": maxmind("FR", "EU"), // adjacent, same region: merges
+		"192.0.2.0/25":    maxmind("DE", "EU"),
+		"192.0.2.128/25":  maxmind("FR", "EU"), // adjacent, same region: merges
 		"198.51.100.0/24": {"registered_country": map[string]any{"iso_code": "US"}, "continent": map[string]any{"code": "NA"}},
 		"203.0.113.0/24":  {"country_code": "jp", "continent_code": "AS"}, // IPinfo Lite, lower case
-		"2001:db8::/32":   {"country": "BR", "continent": "SA"},          // IPinfo country database
-		"2001:db9::/32":   {"region": "measured"},                        // an operator's own database
-		"10.0.0.0/8":      maxmind("AQ", "AN"),                           // mapped nowhere
+		"2001:db8::/32":   {"country": "BR", "continent": "SA"},           // IPinfo country database
+		"2001:db9::/32":   {"region": "measured"},                         // an operator's own database
+		"10.0.0.0/8":      maxmind("AQ", "AN"),                            // mapped nowhere
 	})
 	if err != nil {
 		t.Fatal(err)

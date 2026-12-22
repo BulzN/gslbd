@@ -1,12 +1,14 @@
 // Package admin serves the operator HTTP endpoints: liveness, readiness,
-// Prometheus metrics, the JSON status API the UI consumes, and pprof.
+// Prometheus metrics, the JSON status and override API, and pprof.
 // It binds to localhost by default. It is not hardened for the internet.
 package admin
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -15,6 +17,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -37,6 +40,9 @@ type Options struct {
 	Use         func(id uint64) error
 	QueryLog    *querylog.Hub
 	Pins        *state.Pins
+	// Log records every override an operator sets: who changed what, from
+	// which value. nil: slog.Default().
+	Log *slog.Logger
 }
 
 // Generation is one retained configuration (Vinyl's vcl.list).
@@ -54,6 +60,9 @@ func Handler(o Options) http.Handler {
 	snap, reg, ready, live := o.Snap, o.Registry, o.Ready, o.Live
 	if o.Pins == nil {
 		o.Pins, _ = state.OpenPins("") // in memory, never fails
+	}
+	if o.Log == nil {
+		o.Log = slog.Default()
 	}
 	mux := http.NewServeMux()
 	// Live query log, VSL style: GET /api/v1/log?q=<query>&limit=<n> streams
@@ -152,19 +161,24 @@ func Handler(o Options) http.Handler {
 			http.Error(w, "no domain lists "+a.String(), http.StatusNotFound)
 			return
 		}
+		var before, after state.Override
 		err = o.Pins.Update(a, func(v state.Override) state.Override {
+			before = v
 			if args.Has("state") {
 				v.State = pin
 			}
 			if args.Has("weight") {
 				v.Weight = uint32(pct)
 			}
+			after = v
 			return v
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		// The audit trail of who steered traffic by hand.
+		o.Log.Info("override set", "addr", a, "from", overrideText(before), "to", overrideText(after), "remote", r.RemoteAddr)
 		writeJSON(w, o.Pins.List())
 	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -187,8 +201,30 @@ func Handler(o Options) http.Handler {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		telemetry.WritePrometheus(w, reg.Gather())
 	})
-	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, status(snap.Load()))
+	// The page reads the status every 2 seconds, and it is linear in the
+	// backends: about 300 bytes each in compact JSON, which a browser (and
+	// Go's HTTP client) takes gzipped, at a tenth of that.
+	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		st := status(snap.Load())
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Vary", "Accept-Encoding")
+		if !acceptsGzip(r) {
+			_ = json.NewEncoder(w).Encode(st)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		zw := gzipWriters.Get().(*gzip.Writer)
+		zw.Reset(w)
+		_ = json.NewEncoder(zw).Encode(st)
+		_ = zw.Close()
+		gzipWriters.Put(zw)
+	})
+	// Peers (health.peers) read this node's probe verdicts here: address ->
+	// up, for checked backends whose probe has answered. It is the part of
+	// the status a quorum needs, about 20 bytes an address.
+	mux.HandleFunc("GET /api/v1/votes", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(votes(snap.Load()))
 	})
 	mux.HandleFunc("GET /debug/pprof/", pprof.Index)
 	mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
@@ -222,11 +258,50 @@ func writable(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// overrideText is an override as "drain/50%": state, then weight.
+func overrideText(o state.Override) string {
+	return o.State.String() + "/" + strconv.FormatUint(uint64(o.Weight), 10) + "%"
+}
+
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(v)
+}
+
+// gzipWriters keeps the compressors of the status (each holds about 1 MB
+// of tables) across requests.
+var gzipWriters = sync.Pool{New: func() any {
+	zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed) // a valid level: no error
+	return zw
+}}
+
+func acceptsGzip(r *http.Request) bool {
+	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		coding, q, _ := strings.Cut(strings.TrimSpace(part), ";")
+		if strings.TrimSpace(coding) == "gzip" && strings.ReplaceAll(strings.TrimSpace(q), " ", "") != "q=0" {
+			return true
+		}
+	}
+	return false
+}
+
+// votes is the body of GET /api/v1/votes.
+func votes(s *state.Snapshot) map[string]bool {
+	m := map[string]bool{}
+	for _, d := range s.Domains {
+		for _, bs := range [][]state.Backend{d.V4, d.V6} {
+			for i := range bs {
+				if h := bs[i].Health; h != nil {
+					if info := h.Info(); info.Checked {
+						m[bs[i].Addr.String()] = info.Up
+					}
+				}
+			}
+		}
+	}
+	return m
 }
 
 // Status is the JSON document of GET /api/v1/status.
@@ -273,7 +348,8 @@ type BackendStatus struct {
 func status(s *state.Snapshot) Status {
 	out := Status{PID: os.Getpid(), Generation: s.Generation, LoadedAt: s.Loaded, Domains: []DomainStatus{}}
 	for _, d := range s.Domains {
-		ds := DomainStatus{Name: d.Name, TTL: d.TTL, MaxAnswers: d.MaxAnswers, FailOpen: d.FailOpen, Affinity: d.Affinity, UpShare: d.UpShare}
+		ds := DomainStatus{Name: d.Name, TTL: d.TTL, MaxAnswers: d.MaxAnswers, FailOpen: d.FailOpen, Affinity: d.Affinity, UpShare: d.UpShare,
+			Backends: make([]BackendStatus, 0, len(d.V4)+len(d.V6))}
 		for _, bs := range [][]state.Backend{d.V4, d.V6} {
 			first := len(ds.Backends)
 			for i := range bs {
