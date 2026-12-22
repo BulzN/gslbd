@@ -12,7 +12,7 @@ DOCKER     := docker run $(RUN_FLAGS) $(TEST_IMAGE)
 PRIV       := docker run --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON --cap-add SYS_ADMIN \
 	--security-opt apparmor=unconfined --device /dev/net/tun $(RUN_FLAGS) $(TEST_IMAGE)
 
-.PHONY: all test lint fuzz bench dst determinism test-image e2e e2e-local loadtest chaos generate corpus image k8s-e2e vuln sbom check
+.PHONY: all test lint fuzz bench dst determinism test-image e2e e2e-local loadtest chaos generate corpus image k8s-e2e vuln sbom ui ui-check check
 
 all: check
 
@@ -92,6 +92,21 @@ corpus: test-image
 generate: test-image
 	$(DOCKER) sh -c 'cd internal/xdpfilter && go generate ./...'
 
+# The operator page: ui/ (React, Arc components) built into
+# internal/admin/ui, which is committed, so building gslbd needs no Node and
+# go install works from the module alone. The build runs in a pinned Node
+# image; ui-check fails when the committed files are not what the sources
+# build to. For work on the page: cd ui && npm ci && npm run dev.
+NODE_IMAGE := node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
+ui:
+	docker run --rm --user "$$(id -u):$$(id -g)" -e HOME=/tmp -e npm_config_update_notifier=false \
+		-v "$(CURDIR)":/src --tmpfs /src/ui/node_modules:exec,mode=1777 -w /src/ui $(NODE_IMAGE) \
+		sh -c 'npm ci --no-audit --no-fund && npm run build'
+
+ui-check: ui
+	git diff --exit-code -- internal/admin/ui
+	test -z "$$(git status --porcelain -- internal/admin/ui)" || { git status --porcelain -- internal/admin/ui; exit 1; }
+
 # OCI image (Red Hat hardened static base, FIPS module, non-root, pinned digests).
 # The index covers the platforms those bases publish: amd64, arm64, s390x.
 # ppc64le and riscv64 are not in the base, so they are not in the image.
@@ -137,4 +152,4 @@ vuln:
 	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 
 # Everything a change must pass before it counts as done.
-check: lint vuln test dst e2e chaos k8s-e2e
+check: lint vuln test dst e2e chaos k8s-e2e ui-check

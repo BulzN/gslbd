@@ -47,6 +47,20 @@ The binary contains the Go standard library and the modules below. Their license
 | `github.com/pelletier/go-toml/v2` | MIT |
 | `go.yaml.in/yaml/v3`, `gopkg.in/yaml.v3` | MIT, with a NOTICE file |
 
+The binary also carries the operator page (`internal/admin/ui`, built from [ui/](../ui/)). Its JavaScript, CSS and fonts come from:
+
+| Component | License |
+|---|---|
+| Arc free components (uiarc.dev), copied into `ui/src/components/arc` | MIT |
+| React, React DOM, scheduler | MIT |
+| Radix UI dialog and its primitives, react-remove-scroll and its helpers | MIT |
+| Motion (`motion`, `framer-motion`, `motion-dom`, `motion-utils`) | MIT |
+| Hugeicons (`@hugeicons/core-free-icons`, `@hugeicons/react`) | MIT |
+| `tslib` | 0BSD |
+| Geist and Inter fonts (`@fontsource-variable`), Latin subset | SIL OFL 1.1 |
+
+The minified files keep no license comments, so `npm run build` writes every notice to `internal/admin/ui/licenses.txt`, which is embedded with the page and served at `/licenses.txt`. Arc Pro components are licensed per seat and are not in this repository.
+
 Two conditions follow from these licenses. The MIT and BSD licenses require that the copyright notice and the license text travel with the software. The Apache license requires the same, and it also requires that the contents of any NOTICE file be kept. The two YAML modules carry one. A person who distributes the binary or the container image should include these notices. The command `make sbom` writes a software bill of materials that lists every component and its declared license, and it is the right starting point.
 
 Apache-2.0 code may be combined into an AGPL-3.0 work. The reverse is not true, so a project that wants to reuse `gslbd` code under the Apache license cannot do so.
@@ -64,6 +78,8 @@ These are not part of the binary, and they carry their own terms.
 | BIND `delv`, Unbound | MPL-2.0, BSD-3-Clause | Validating DNSSEC answers in the end-to-end tests. |
 | `clang`, `llvm`, `libbpf` | Apache-2.0 with exceptions, LGPL-2.1 or BSD-2-Clause | Rebuilding the XDP object. |
 | Docker, kind, Syft, Grype | Apache-2.0 | Images, cluster tests, bill of materials and scanning. |
+| Node.js (the `node:26-slim` image), npm, Vite, Rolldown, TypeScript, the shadcn CLI | MIT, Artistic-2.0, MIT, MIT, Apache-2.0, MIT | Building the operator page. |
+| Chromium | BSD-3-Clause and others | Driving the operator page in the end-to-end tests. |
 
 Running a GPL program as a separate process does not place its license on this project. Their licenses were not re-checked file by file, and the table gives the usual terms of each project.
 

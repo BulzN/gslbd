@@ -4,6 +4,8 @@ A change is easier to review when the tests have already been run. Run
 `make check` before sending one. It runs lint, the vulnerability scan, the
 unit tests, the deterministic simulation and the end to end suites. The
 Linux suites run in a container, so Docker is the only extra requirement.
+A change to the operator page in `ui/` is tried with `npm run dev` there,
+and the result of `make ui` is committed with it.
 
 Rules the project keeps.
 

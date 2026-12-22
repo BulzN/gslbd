@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -59,6 +60,50 @@ func get(h http.Handler, path string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 	return rec
+}
+
+// TestUI covers how the page is served: the policy and cache headers, every
+// asset index.html names, and no directory listing or stale cache on a miss.
+func TestUI(t *testing.T) {
+	h := handler(t, snapshot(t, 1, 1, nil), nil, nil)
+	rec := get(h, "/")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `<div id="root">`) {
+		t.Fatalf("GET / = %d %q", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Security-Policy"); got != uiPolicy {
+		t.Fatalf("Content-Security-Policy = %q", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("index Cache-Control = %q", got)
+	}
+	assets := regexp.MustCompile(`/assets/[^"]+`).FindAllString(rec.Body.String(), -1)
+	if len(assets) < 2 {
+		t.Fatalf("index.html names %v, want a script and a stylesheet", assets)
+	}
+	for _, a := range assets {
+		rec := get(h, a)
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("GET %s = %d, %d bytes", a, rec.Code, rec.Body.Len())
+		}
+		if got := rec.Header().Get("Cache-Control"); !strings.Contains(got, "immutable") {
+			t.Fatalf("%s Cache-Control = %q", a, got)
+		}
+		if got, want := rec.Header().Get("Content-Type"), map[bool]string{true: "text/javascript", false: "text/css"}[strings.HasSuffix(a, ".js")]; !strings.HasPrefix(got, want) {
+			t.Fatalf("%s Content-Type = %q, want %s", a, got, want)
+		}
+	}
+	if rec := get(h, "/licenses.txt"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "react-dom") || !strings.Contains(rec.Body.String(), "Elia Kuratli") {
+		t.Fatalf("GET /licenses.txt = %d, %d bytes", rec.Code, rec.Body.Len())
+	}
+	for _, path := range []string{"/assets/", "/assets/missing.js", "/index.html", "/ui/index.html"} {
+		rec := get(h, path)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", path, rec.Code)
+		}
+		if strings.Contains(rec.Header().Get("Cache-Control"), "immutable") {
+			t.Fatalf("GET %s: a miss is cached for good", path)
+		}
+	}
 }
 
 // TestOverrideLogged: every accepted change of an override is logged with

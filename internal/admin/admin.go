@@ -1,5 +1,6 @@
 // Package admin serves the operator HTTP endpoints: liveness, readiness,
-// Prometheus metrics, the JSON status and override API, and pprof.
+// Prometheus metrics, the JSON status and override API, the page built on
+// them (ui.go), and pprof.
 // It binds to localhost by default. It is not hardened for the internet.
 package admin
 
@@ -231,6 +232,7 @@ func Handler(o Options) http.Handler {
 	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
+	serveUI(mux)
 	// A browser on the operator's machine must not be usable to change
 	// anything from another site's page (CSRF).
 	return http.NewCrossOriginProtection().Handler(mux)
