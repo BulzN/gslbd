@@ -1,0 +1,39 @@
+{{define "head"}}<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<link rel="stylesheet" href="{{.CSS}}">{{end}}
+
+{{define "shell"}}<!doctype html>
+<html lang="en">
+<head>
+{{template "head" .}}
+<title>gslbd</title>
+</head>
+<body class="shell">
+<header class="bar">
+  <h1>gslbd</h1>
+  <p class="live">{{if .Live}}Updates every {{.Refresh}} s. <a href="{{.PauseURL}}">Pause updates</a>{{else}}Updates paused. <a href="{{.ResumeURL}}">Resume updates</a>{{end}}</p>
+  <form class="find" method="get" action="/" role="search">
+    <label for="q">Find a domain or address</label>
+    <input id="q" name="q" type="search" value="{{.Q}}" maxlength="200" autocomplete="off" spellcheck="false">
+    <fieldset class="seg">
+      <legend>Show</legend>
+      <label><input type="radio" name="view" value="all"{{if not .Attention}} checked{{end}}> All domains</label>
+      <label><input type="radio" name="view" value="attention"{{if .Attention}} checked{{end}}> Needs attention</label>
+    </fieldset>
+    <span class="pair"><label for="every">Update every</label>
+    <select id="every" name="every">{{range .Periods}}<option value="{{.Seconds}}"{{if .Selected}} selected{{end}}>{{.Seconds}} s</option>{{end}}</select></span>
+    {{- if not .Live}}<input type="hidden" name="live" value="0">{{end}}
+    <button type="submit">Show</button>
+  </form>
+</header>
+{{with .Done}}<p class="notice" role="status">{{.}}</p>{{end}}
+<iframe name="board" title="Domains and backends" src="{{.BoardURL}}"></iframe>
+<footer class="foot">
+  <a href="/api/v1/status">Status as JSON</a>
+  <a href="/api/v1/pins">Overrides as JSON</a>
+  <a href="/metrics">Metrics</a>
+</footer>
+</body>
+</html>
+{{end}}

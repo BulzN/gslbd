@@ -37,7 +37,8 @@ func (b *browser) metrics() map[string]float64 {
 	return m
 }
 
-// heap is the JavaScript heap in use after a full collection.
+// heap is the JavaScript heap in use after a full collection: what the
+// documents the board has been leave behind.
 func (b *browser) heap() float64 {
 	b.t.Helper()
 	b.call("HeapProfiler.collectGarbage", nil, nil)
@@ -50,17 +51,14 @@ func (b *browser) typeText(s string) {
 	b.call("Input.insertText", map[string]any{"text": s}, nil)
 }
 
-// statusReads counts the page's reads of /api/v1/status so far.
-const statusReads = `performance.getEntriesByType("resource").filter(e => e.name.endsWith("/api/v1/status")).length`
-
 // TestUILoad battle-tests the page against a large configuration: 2,000
-// domains and 10,000 backends (a tenth of them probed, some failing, 300
+// domains and 10,000 backends (a tenth of them probed, some failing, 440
 // overrides), in a real browser against the real binary, while DNS takes
 // queries. What it holds:
-//   - the page renders one page of backends, so its DOM is bounded by the
+//   - the board holds one page of backends, so its DOM is bounded by the
 //     page, not by the configuration (O(page), not O(backends));
-//   - a refresh costs bounded main-thread time and leaks no memory;
-//   - its counts match the status API's;
+//   - a reload costs bounded main-thread time and leaks no memory;
+//   - its summary matches the status API's;
 //   - search, the attention filter, paging and an override work at that
 //     size, within an operator's patience;
 //   - DNS answers every query meanwhile.
@@ -134,13 +132,13 @@ func TestUILoad(t *testing.T) {
 		return nil
 	})
 
-	// The status API at this size, as the page reads it (gzip) and as curl
-	// does (plain). Under the race detector: an upper bound.
+	// One reload of the board at this size, compressed as a browser asks
+	// for it and plain. Under the race detector: an upper bound.
 	for _, enc := range []string{"gzip", "identity"} {
 		var took []time.Duration
 		var size int64
 		for range 10 {
-			req, _ := http.NewRequest(http.MethodGet, "http://"+d.Admin+"/api/v1/status", nil)
+			req, _ := http.NewRequest(http.MethodGet, "http://"+d.Admin+"/board", nil)
 			req.Header.Set("Accept-Encoding", enc)
 			start := time.Now()
 			resp, err := (&http.Transport{DisableCompression: true}).RoundTrip(req)
@@ -153,7 +151,7 @@ func TestUILoad(t *testing.T) {
 			size = n
 		}
 		slices.Sort(took)
-		t.Logf("GET /api/v1/status, %s: %d bytes, median %v, max %v", enc, size, took[len(took)/2], took[len(took)-1])
+		t.Logf("GET /board, %s: %d bytes, median %v, max %v", enc, size, took[len(took)/2], took[len(took)-1])
 	}
 
 	// DNS keeps answering while the page works.
@@ -186,15 +184,15 @@ func TestUILoad(t *testing.T) {
 	br := newBrowser(t)
 	br.call("Performance.enable", nil, nil)
 	start := time.Now()
-	br.open("http://" + d.Admin + "/")
-	br.eval(uiHelpers)
-	br.waitFor(30*time.Second, `row("10.0.4.1")`)
+	br.open("http://" + d.Admin + "/?every=2")
+	br.waitFor(30*time.Second, boardReady+" && "+rowJS("10.0.4.1"))
 	firstRender := time.Since(start)
+	br.noScripts()
 
-	// O(page): the DOM holds one page of backends (200), not 10,000.
+	// O(page): the DOM holds one page of backends (about 200), not 10,000.
 	m := br.metrics()
-	rows := string(br.eval(`document.querySelectorAll("tbody tr").length`))
-	t.Logf("first render %v; %s backend rows, %.0f DOM nodes, %.1f MB JS heap", firstRender, rows, m["Nodes"], m["JSHeapUsedSize"]/1e6)
+	rows := string(br.eval(`frames[0].document.querySelectorAll("tbody tr").length`))
+	t.Logf("first render %v; %s backend rows, %.0f DOM nodes", firstRender, rows, m["Nodes"])
 	if n := m["Nodes"]; n > 20000 {
 		t.Errorf("%.0f DOM nodes for one page: the page renders more than it shows", n)
 	}
@@ -202,7 +200,7 @@ func TestUILoad(t *testing.T) {
 		t.Errorf("first render took %v", firstRender)
 	}
 
-	// The counts match the status API's.
+	// The summary matches the status API's.
 	st := d.status()
 	var total, up, attention int
 	over := map[string]bool{}
@@ -224,83 +222,77 @@ func TestUILoad(t *testing.T) {
 			attention++
 		}
 	}
-	for _, want := range []string{
-		fmt.Sprintf("%d of %d backends in rotation. %d domains need attention.", up, total, attention),
-		fmt.Sprintf("Needs attention %d", attention),
-	} {
-		br.waitFor(5*time.Second, fmt.Sprintf("document.body.textContent.includes(%q)", want))
-	}
 	if len(over) != len(pins) {
 		t.Fatalf("status shows %d overrides, the pins file has %d", len(over), len(pins))
 	}
+	want := fmt.Sprintf(`"Domains=%d|Backends in rotation=%d of %d|Domains needing attention=%d|Addresses with an override=%d"`, domains, up, total, attention, len(over))
+	br.waitFor(15*time.Second, fmt.Sprintf(`[...frames[0].document.querySelectorAll(".kpis div")].map(k => k.querySelector("dt").textContent + "=" + k.querySelector("dd").textContent).join("|") === %s`, want))
 
-	// Refreshes: bounded main-thread time each, and a heap that levels off
-	// once warm (JIT, fonts, caches) instead of growing with every refresh.
+	// Reloads: bounded main-thread time each, and memory that does not grow
+	// with them (each reload replaces the board's document).
 	// E2E_UI_REFRESHES soaks longer; make e2e runs 10 after 5 to warm up.
 	refreshes := 10
 	if v, err := strconv.Atoi(os.Getenv("E2E_UI_REFRESHES")); err == nil && v > refreshes {
 		refreshes = v
 	}
-	waitRefreshes := func(n int) {
-		// Counted from the resource timings, which keep 250 entries; cleared
-		// each time so a long soak never fills them.
-		br.eval(`performance.clearResourceTimings()`)
-		br.waitFor(time.Duration(n)*5*time.Second, fmt.Sprintf("%s >= %d", statusReads, n))
-	}
-	waitRefreshes(5)
-	warm := br.heap()
+	br.reloads(5, 10*time.Second)
+	warm, nodes := br.heap(), br.metrics()["Nodes"]
 	series := []string{fmt.Sprintf("%.1f", warm/1e6)}
-	task0 := br.metrics()["TaskDuration"]
-	waitRefreshes(10)
-	perRefresh := (br.metrics()["TaskDuration"] - task0) / 10 * 1000
+	m0 := br.metrics()
+	br.reloads(10, 10*time.Second)
+	m1 := br.metrics()
+	perReload := func(k string) float64 { return (m1[k] - m0[k]) / 10 * 1000 }
 	series = append(series, fmt.Sprintf("%.1f", br.heap()/1e6))
 	for done := 10; done < refreshes; done += 10 {
-		waitRefreshes(10)
+		br.reloads(10, 10*time.Second)
 		series = append(series, fmt.Sprintf("%.1f", br.heap()/1e6))
 	}
 	growth := (br.heap() - warm) / 1e6
-	t.Logf("per refresh: %.0f ms of main-thread work; heap after warm-up and every 10 refreshes (MB): %s", perRefresh, strings.Join(series, " "))
-	if perRefresh > 400 {
-		t.Errorf("a refresh costs %.0f ms of main-thread work", perRefresh)
+	nodeGrowth := br.metrics()["Nodes"] - nodes
+	t.Logf("per reload: %.0f ms main thread (layout %.0f, style %.0f, script %.0f); heap after warm-up and every 10 reloads (MB): %s; DOM nodes %+.0f",
+		perReload("TaskDuration"), perReload("LayoutDuration"), perReload("RecalcStyleDuration"), perReload("ScriptDuration"), strings.Join(series, " "), nodeGrowth)
+	if perReload("TaskDuration") > 400 {
+		t.Errorf("a reload costs %.0f ms of main-thread work", perReload("TaskDuration"))
 	}
 	if growth > 5 {
-		t.Errorf("heap grew %.1f MB over %d refreshes after warm-up", growth, refreshes)
+		t.Errorf("heap grew %.1f MB over %d reloads after warm-up", growth, refreshes)
 	}
 
 	// Search 10,000 backends for one address.
 	start = time.Now()
-	br.eval(`document.querySelector("input[type=search]").focus()`)
+	br.eval(`document.querySelector("#q").focus()`)
 	br.typeText("10.3.17.")
-	br.waitFor(5*time.Second, `row("10.3.17.1") && document.querySelectorAll("section[aria-labelledby^=domain-]").length === 1`)
+	br.eval(`document.querySelector("form.find button").click()`)
+	br.waitFor(10*time.Second, at("/")+" && "+boardReady+" && "+rowJS("10.3.17.1")+` && frames[0].document.querySelectorAll("section.domain").length === 1`)
 	t.Logf("search: %v", time.Since(start))
 
 	// Only the domains that need attention, then page 2 of them.
-	br.eval(`press(document, "Clear search")`)
-	br.waitFor(5*time.Second, `document.querySelector("input[type=search]").value === "" && row("10.0.4.1")`)
 	start = time.Now()
-	br.eval(`document.querySelector('button[data-value="attention"]').click()`)
-	br.waitFor(5*time.Second, `!row("10.0.4.1") && document.body.textContent.includes("Page 1 of")`)
-	first := string(br.eval(`document.querySelector("section[aria-labelledby^=domain-] h2").textContent`))
-	br.eval(`press(document, "Next page")`)
-	br.waitFor(5*time.Second, fmt.Sprintf(`document.querySelector("section[aria-labelledby^=domain-] h2").textContent !== %s && document.body.textContent.includes("Page 2 of")`, first))
+	br.eval(`document.querySelector("#q").value = ""; document.querySelector("input[name=view][value=attention]").click(); document.querySelector("form.find button").click()`)
+	br.waitFor(10*time.Second, at("/")+" && "+boardReady+" && !"+rowJS("10.0.4.1")+` && frames[0].document.body.innerText.includes("Page 1 of")`)
+	first := string(br.eval(`frames[0].document.querySelector("section.domain h2").textContent`))
+	br.eval(`frames[0].document.querySelector("a[rel=next]").click()`)
+	br.waitFor(10*time.Second, at("/")+" && "+boardReady+fmt.Sprintf(` && frames[0].document.querySelector("section.domain h2").textContent !== %s && frames[0].document.body.innerText.includes("Page 2 of")`, first))
 	t.Logf("attention filter and next page: %v", time.Since(start))
 
-	// An override from page 2, at this size: the server has it at once.
-	target := strings.Trim(string(br.eval(`document.querySelector("section[aria-labelledby^=domain-] tbody tr td").textContent`)), `"`)
+	// An override from page 2, at this size: the server has it at once and
+	// the operator is back on page 2.
+	target := strings.Trim(string(br.eval(`frames[0].document.querySelector("section.domain tbody th").textContent.trim()`)), `"`)
 	start = time.Now()
-	br.eval(fmt.Sprintf(`press(document, "Edit the override of %s")`, target))
-	br.waitFor(5*time.Second, `dialog()`)
+	br.eval(`frames[0].document.querySelector("section.domain tbody th a").click()`)
+	br.waitFor(10*time.Second, at("/backend/"+target))
 	state := "down"
 	if d.pins()[target].State == "down" {
 		state = "up"
 	}
-	br.eval(fmt.Sprintf(`choose(%q); press(dialog(), "Apply override")`, state))
-	br.waitFor(10*time.Second, `!dialog()`)
+	br.eval(fmt.Sprintf(`document.querySelector("input[name=state][value=%s]").click(); document.querySelector("form.override button").click()`, state))
+	br.waitFor(10*time.Second, at("/")+` && document.querySelector(".notice") && location.search.includes("page=2")`)
 	if got := d.pins()[target].State; got != state {
 		t.Fatalf("override of %s from page 2: %q, want %q", target, got, state)
 	}
 	t.Logf("override of %s from page 2 applied in %v", target, time.Since(start))
 	br.noCSPViolations()
+	br.noScripts()
 
 	close(stop)
 	wg.Wait()

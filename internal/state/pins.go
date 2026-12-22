@@ -183,6 +183,17 @@ func (p *Pins) Cell(a netip.Addr) *atomic.Uint32 {
 	return p.cell(a)
 }
 
+// Get returns the override of a: NoOverride when none was set.
+func (p *Pins) Get(a netip.Addr) Override {
+	p.mu.Lock()
+	c := p.cells[a.Unmap()]
+	p.mu.Unlock()
+	if c == nil {
+		return NoOverride
+	}
+	return overrideOf(c.Load())
+}
+
 // Set changes the pin of a and keeps its weight.
 func (p *Pins) Set(a netip.Addr, pin Pin) error {
 	return p.Update(a, func(o Override) Override { o.State = pin; return o })

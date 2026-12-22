@@ -2,14 +2,16 @@ package e2e
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -62,6 +64,7 @@ func newBrowser(t *testing.T) *browser {
 	cmd := exec.Command(bin, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
 		"--no-first-run", "--user-data-dir="+t.TempDir(), "--remote-debugging-pipe", "about:blank")
 	cmd.ExtraFiles = []*os.File{cmdR, outW}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // its renderers die with it
 	cmd.Stdout, cmd.Stderr = logOut, logOut
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -69,7 +72,7 @@ func newBrowser(t *testing.T) *browser {
 	_ = cmdR.Close()
 	_ = outW.Close()
 	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
 		_ = cmdW.Close()
 		_ = outR.Close()
@@ -188,20 +191,53 @@ func (b *browser) noCSPViolations() {
 	}
 }
 
-// Page helpers: the row of an address, the dialog, and its controls. They
-// find elements by what an operator reads: labels and text.
-const uiHelpers = `
-window.row = addr => [...document.querySelectorAll("tbody tr")].find(r => r.querySelector("td")?.textContent === addr);
-window.dialog = () => document.querySelector("[role=dialog]");
-window.press = (root, name) => [...root.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === name || b.textContent.trim() === name).click();
-window.choose = state => dialog().querySelector("input[type=radio][value=" + state + "]").click();
-`
+// Page helpers, as JavaScript expressions the test evaluates (the page has
+// none of its own). The board is the frame of the shell; elements are found
+// by what an operator reads.
 
-// TestUI drives the embedded operator page in a real browser against the
-// real binary: it renders the status, changes overrides through its dialog
-// (and DNS follows), picks up a change made elsewhere by itself, shows a
-// write the server refuses instead of swallowing it, and loads nothing its
-// Content-Security-Policy blocks.
+// rowJS is the board's row of an address.
+func rowJS(addr string) string {
+	return fmt.Sprintf(`[...(frames[0]?.document.querySelectorAll("tbody tr") ?? [])].find(r => r.querySelector("th")?.textContent.trim() === %q)`, addr)
+}
+
+// boardJS is the text of the board.
+const boardJS = `(frames[0]?.document?.body?.innerText ?? "")`
+
+// boardReady is true once the frame holds a board that has loaded.
+const boardReady = `frames[0]?.location.pathname === "/board" && frames[0].document.readyState === "complete"`
+
+// at is true once the top page is path and has loaded.
+func at(path string) string {
+	return fmt.Sprintf(`location.pathname === %q && document.readyState === "complete"`, path)
+}
+
+// noScripts fails the test if the shell, its board or the page open holds
+// any script element.
+func (b *browser) noScripts() {
+	b.t.Helper()
+	if n := string(b.eval(`document.scripts.length + (frames[0]?.document.scripts.length ?? 0)`)); n != "0" {
+		b.t.Fatalf("the page holds %s script elements", n)
+	}
+}
+
+// reloads waits until the board has reloaded itself n times.
+func (b *browser) reloads(n int, timeout time.Duration) {
+	b.t.Helper()
+	for range n {
+		// Compared in the page: the JSON of a float need not spell it as
+		// JavaScript does.
+		b.eval(`window.lastBoard = frames[0].performance.timeOrigin`)
+		b.waitFor(timeout, boardReady+` && frames[0].performance.timeOrigin !== window.lastBoard`)
+	}
+}
+
+// TestUI drives the operator page in a real browser against the real
+// binary. The page has no JavaScript: links, forms and a board that reloads
+// itself. It shows the status, changes overrides through the form of an
+// address (and DNS follows), picks up a change made elsewhere by itself,
+// keeps what the operator types across reloads, refuses to overwrite a
+// change made in between, explains a write the server refuses, and loads
+// nothing its Content-Security-Policy blocks.
 func TestUI(t *testing.T) {
 	a, b := newBackend(t, "127.0.0.81"), newBackend(t, "127.0.0.82")
 	cfg := zone + fastCheck + fmt.Sprintf(`domains:
@@ -215,77 +251,100 @@ func TestUI(t *testing.T) {
 	d := startDaemon(t, cfg)
 	app := func() *dns.Msg { return q("app.gslb.test", dns.TypeA) }
 	d.waitAnswers(5*time.Second, app, a.IP, b.IP)
+	base := "http://" + d.Admin
 
 	br := newBrowser(t)
-	br.open("http://" + d.Admin + "/")
-	br.eval(uiHelpers)
-	br.waitFor(10*time.Second, `row("127.0.0.81") && row("127.0.0.82") && row("127.0.0.83")`)
-	for _, want := range []string{"app.gslb.test", "static.gslb.test", "Ready"} {
-		br.waitFor(5*time.Second, fmt.Sprintf("document.body.innerText.includes(%q)", want))
+	br.open(base + "/?every=2")
+	br.waitFor(10*time.Second, boardReady+" && "+rowJS("127.0.0.81")+" && "+rowJS("127.0.0.83"))
+	for _, want := range []string{"app.gslb.test", "static.gslb.test", "Backends in rotation"} {
+		br.waitFor(5*time.Second, fmt.Sprintf("%s.includes(%q)", boardJS, want))
 	}
-	br.waitFor(5*time.Second, `row("127.0.0.81").innerText.includes("In rotation") && row("127.0.0.81").innerText.includes("Up")`)
-	br.waitFor(5*time.Second, `row("127.0.0.83").innerText.includes("Not checked")`)
+	br.waitFor(5*time.Second, rowJS("127.0.0.81")+`.innerText.includes("In rotation") && `+rowJS("127.0.0.81")+`.innerText.includes("Up")`)
+	br.waitFor(5*time.Second, rowJS("127.0.0.83")+`.innerText.includes("Not checked")`)
+	br.noScripts()
 
-	// Drain one backend through the dialog. The server keeps it, DNS stops
-	// answering it, and the row says so.
-	br.eval(`press(document, "Edit the override of 127.0.0.81")`)
-	br.waitFor(5*time.Second, `dialog() && dialog().innerText.includes("app.gslb.test")`)
-	br.eval(`choose("drain"); press(dialog(), "Apply override")`)
-	br.waitFor(5*time.Second, `!dialog()`)
+	// Drain one backend through its form. The server keeps it, DNS stops
+	// answering it, and the board says so.
+	br.eval(rowJS("127.0.0.81") + `.querySelector("a").click()`)
+	br.waitFor(5*time.Second, at("/backend/127.0.0.81")+` && document.body.innerText.includes("app.gslb.test")`)
+	br.noScripts()
+	br.eval(`document.querySelector("input[name=state][value=drain]").click(); document.querySelector("form.override button").click()`)
+	br.waitFor(5*time.Second, at("/")+` && document.querySelector(".notice")?.textContent === "Override of 127.0.0.81 applied. It is now drain."`)
+	if !strings.Contains(string(br.eval(`location.search`)), "every=2") {
+		t.Fatalf("the form did not return to the view it came from: %s", br.eval(`location.search`))
+	}
 	if got := d.pins()["127.0.0.81"]; got.State != "drain" || got.Weight != 100 {
 		t.Fatalf("after drain in the page, override = %+v", got)
 	}
 	if got := d.answerSet(50, app); len(got) != 1 || got[b.IP] != 50 {
 		t.Fatalf("after drain in the page, answers = %v, want only %s", got, b.IP)
 	}
-	br.waitFor(5*time.Second, `row("127.0.0.81").innerText.includes("Drain") && row("127.0.0.81").innerText.includes("Out of rotation")`)
+	br.waitFor(5*time.Second, boardReady+" && "+rowJS("127.0.0.81")+`.innerText.includes("Drain") && `+rowJS("127.0.0.81")+`.innerText.includes("Out of rotation")`)
 
-	// Halve the other one's weight with the stepper (step 10%).
-	br.eval(`press(document, "Edit the override of 127.0.0.82")`)
-	br.waitFor(5*time.Second, `dialog()`)
-	br.eval(`for (let i = 0; i < 5; i++) press(dialog(), "Decrease Weight")`)
-	br.waitFor(5*time.Second, `dialog().querySelector("[role=spinbutton]").getAttribute("aria-valuenow") === "50"`)
-	br.eval(`press(dialog(), "Apply override")`)
-	br.waitFor(5*time.Second, `!dialog()`)
+	// Halve the other one's weight.
+	br.open(base + "/backend/127.0.0.82?every=2")
+	br.eval(`document.querySelector("#weight").value = "50"; document.querySelector("form.override button").click()`)
+	br.waitFor(5*time.Second, at("/")+` && document.querySelector(".notice")?.textContent === "Override of 127.0.0.82 applied. It is now weight 50%."`)
 	if got := d.pins()["127.0.0.82"]; got.State != "auto" || got.Weight != 50 {
 		t.Fatalf("after the weight change in the page, override = %+v", got)
 	}
-	br.waitFor(5*time.Second, `row("127.0.0.82").innerText.includes("Weight 50%")`)
+	br.waitFor(5*time.Second, boardReady+" && "+rowJS("127.0.0.82")+`.innerText.includes("Weight 50%")`)
 
 	// A change made elsewhere (curl, another operator) reaches the open page
-	// by itself.
+	// by itself, while what the operator is typing in the search box stays.
+	br.eval(`document.querySelector("#q").focus()`)
+	br.typeText("app")
 	if code, body := d.pin("127.0.0.83", "down"); code != http.StatusOK {
 		t.Fatalf("pin: %d %s", code, body)
 	}
-	br.waitFor(5*time.Second, `row("127.0.0.83").innerText.includes("Force down")`)
+	br.waitFor(10*time.Second, boardReady+" && "+rowJS("127.0.0.83")+`?.innerText.includes("Force down")`)
+	br.reloads(2, 10*time.Second)
+	if got := string(br.eval(`document.querySelector("#q").value + "|" + document.activeElement.id`)); got != `"app|q"` {
+		t.Fatalf("after reloads of the board, the search box holds %s", got)
+	}
+	br.eval(`document.querySelector("form.find button").click()`)
+	br.waitFor(5*time.Second, at("/")+" && "+boardReady+" && "+rowJS("127.0.0.81")+" && !"+rowJS("127.0.0.83"))
+
+	// Pausing stops the reloads.
+	br.eval(`[...document.querySelectorAll("a")].find(a => a.textContent === "Pause updates").click()`)
+	br.waitFor(5*time.Second, at("/")+" && "+boardReady+` && document.body.innerText.includes("Updates paused") && !frames[0].document.querySelector("meta[http-equiv=refresh]")`)
+
+	// Someone changes the weight while the form of that address is open: the
+	// form refuses to overwrite it and shows what it is now.
+	br.open(base + "/backend/127.0.0.82")
+	if code, body := d.override("127.0.0.82", "weight=70"); code != http.StatusOK {
+		t.Fatalf("weight: %d %s", code, body)
+	}
+	br.eval(`document.querySelector("#weight").value = "30"; document.querySelector("form.override button").click()`)
+	br.waitFor(5*time.Second, `document.readyState === "complete" && document.querySelector("[role=alert]")?.textContent.includes("someone changed this override while the page was open. It is now weight 70%.")`)
+	if got := d.pins()["127.0.0.82"]; got.Weight != 70 {
+		t.Fatalf("the form overwrote a change made in between: %+v", got)
+	}
 	br.noCSPViolations()
 
 	// The same page under a name that is not an IP address or "localhost"
-	// (DNS rebinding) may read but not write, and says why in the dialog.
+	// (DNS rebinding) may read but not write, and says why.
 	_, port, _ := net.SplitHostPort(d.Admin)
-	br.open("http://gslb.localhost:" + port + "/")
-	br.eval(uiHelpers)
-	br.waitFor(10*time.Second, `row("127.0.0.81")`)
-	br.eval(`press(document, "Edit the override of 127.0.0.81")`)
-	br.waitFor(5*time.Second, `dialog()`)
-	br.eval(`choose("auto"); press(dialog(), "Apply override")`)
-	br.waitFor(5*time.Second, `dialog() && dialog().innerText.includes("The override was not applied") && dialog().innerText.includes("Host header")`)
+	br.open("http://gslb.localhost:" + port + "/backend/127.0.0.81")
+	br.eval(`document.querySelector("input[name=state][value=auto]").click(); document.querySelector("form.override button").click()`)
+	br.waitFor(5*time.Second, `document.readyState === "complete" && document.querySelector("[role=alert]")?.textContent.includes("Not applied: changes need a Host header")`)
 	if got := d.pins()["127.0.0.81"]; got.State != "drain" {
 		t.Fatalf("a refused write changed the override: %+v", got)
 	}
 	br.noCSPViolations()
 
 	// The page's own headers.
-	resp, err := http.Get("http://" + d.Admin + "/")
+	resp, err := http.Get(base + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
+	page, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.HasPrefix(csp, "default-src 'none'") || strings.Contains(csp, "script-src") {
 		t.Fatalf("Content-Security-Policy = %q", csp)
 	}
-	if n, _ := strconv.Atoi(resp.Header.Get("Content-Length")); resp.StatusCode != http.StatusOK || n == 0 {
-		t.Fatalf("GET / = %d, %d bytes", resp.StatusCode, n)
+	if resp.StatusCode != http.StatusOK || len(page) == 0 || bytes.Contains(page, []byte("<script")) {
+		t.Fatalf("GET / = %d, %d bytes", resp.StatusCode, len(page))
 	}
 }
 
