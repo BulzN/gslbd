@@ -1,6 +1,6 @@
 // Package admin serves the operator HTTP endpoints: liveness, readiness,
-// Prometheus metrics, the JSON status and override API, the page built on
-// them (ui.go), and pprof.
+// Prometheus metrics, the JSON status and override API, the operator page
+// (page.go: HTML and forms, no JavaScript), and pprof.
 // It binds to localhost by default. It is not hardened for the internet.
 package admin
 
@@ -162,24 +162,18 @@ func Handler(o Options) http.Handler {
 			http.Error(w, "no domain lists "+a.String(), http.StatusNotFound)
 			return
 		}
-		var before, after state.Override
-		err = o.Pins.Update(a, func(v state.Override) state.Override {
-			before = v
-			if args.Has("state") {
-				v.State = pin
-			}
-			if args.Has("weight") {
-				v.Weight = uint32(pct)
-			}
-			after = v
-			return v
-		})
-		if err != nil {
+		var c change
+		if args.Has("state") {
+			c.state = &pin
+		}
+		if args.Has("weight") {
+			w32 := uint32(pct)
+			c.weight = &w32
+		}
+		if _, _, _, err := o.apply(a, c, r.RemoteAddr); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		// The audit trail of who steered traffic by hand.
-		o.Log.Info("override set", "addr", a, "from", overrideText(before), "to", overrideText(after), "remote", r.RemoteAddr)
 		writeJSON(w, o.Pins.List())
 	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -232,7 +226,7 @@ func Handler(o Options) http.Handler {
 	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
-	serveUI(mux)
+	servePage(mux, &o)
 	// A browser on the operator's machine must not be usable to change
 	// anything from another site's page (CSRF).
 	return http.NewCrossOriginProtection().Handler(mux)
@@ -244,20 +238,61 @@ func Handler(o Options) http.Handler {
 // name an attacker re-points at 127.0.0.1 (DNS rebinding) is same-origin to
 // the browser, so the cross-origin check alone would let it through.
 func writable(w http.ResponseWriter, r *http.Request) bool {
+	if msg := refusal(r); msg != "" {
+		http.Error(w, msg, http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+// refusal says why a request may not change anything, or "" when it may.
+func refusal(r *http.Request) string {
 	ap, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil || !ap.Addr().Unmap().IsLoopback() {
-		http.Error(w, "changes are accepted from loopback only", http.StatusForbidden)
-		return false
+		return "changes are accepted from loopback only"
 	}
 	host, _, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		host = r.Host
 	}
 	if _, err := netip.ParseAddr(strings.Trim(host, "[]")); err != nil && host != "localhost" {
-		http.Error(w, "changes need a Host header that is an IP address or localhost", http.StatusForbidden)
-		return false
+		return "changes need a Host header that is an IP address or localhost"
 	}
-	return true
+	return ""
+}
+
+// change is what an operator asks of one address's override: the fields to
+// set (nil: leave it), and, from a page, the value it showed, so that a
+// change someone else made in between is reported instead of overwritten.
+type change struct {
+	state  *state.Pin
+	weight *uint32
+	was    *state.Override // nil: no check (the JSON API)
+}
+
+// apply makes the change under the override store's lock, so the check of
+// was and the write are one step, and logs it: the audit trail of who
+// steered traffic by hand. conflict: a field to change no longer holds the
+// value in was, and nothing was written.
+func (o *Options) apply(a netip.Addr, c change, remote string) (before, after state.Override, conflict bool, err error) {
+	err = o.Pins.Update(a, func(v state.Override) state.Override {
+		before, after = v, v
+		if c.was != nil && (c.state != nil && v.State != c.was.State || c.weight != nil && v.Weight != c.was.Weight) {
+			conflict = true
+			return v
+		}
+		if c.state != nil {
+			after.State = *c.state
+		}
+		if c.weight != nil {
+			after.Weight = *c.weight
+		}
+		return after
+	})
+	if err == nil && !conflict && after != before {
+		o.Log.Info("override set", "addr", a, "from", overrideText(before), "to", overrideText(after), "remote", remote)
+	}
+	return before, after, conflict, err
 }
 
 // overrideText is an override as "drain/50%": state, then weight.

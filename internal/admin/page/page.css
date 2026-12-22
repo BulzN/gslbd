@@ -1,0 +1,141 @@
+/* The operator page. System fonts, no images, no animation. Every state is
+   written out in words; colour only repeats what the words say. Both
+   appearances meet WCAG 2.2 AA contrast (4.5:1 for text). */
+
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --surface: #f5f6f8;
+  --fg: #16181d;
+  --muted: #565c69;
+  --border: #d6d9e0;
+  --accent: #1d5bc7;
+  --ok: #17734a;
+  --bad: #b3261e;
+  --warn: #8f5300;
+  --attn: #fff6e5;
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111317;
+    --surface: #1a1d23;
+    --fg: #e8eaee;
+    --muted: #a3a9b5;
+    --border: #2f343d;
+    --accent: #84adff;
+    --ok: #4cc38a;
+    --bad: #ff8a80;
+    --warn: #f2b552;
+    --attn: #2a2316;
+  }
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); }
+a { color: var(--accent); }
+a:focus-visible, button:focus-visible, input:focus-visible, .scroll:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+h1 { font-size: 1.25rem; font-weight: 600; margin: 0; }
+h2 { font-size: 1rem; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+
+/* The shell: a bar that never reloads (so typing and focus survive), the
+   board in a frame that reloads itself, and a footer. */
+.shell { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+.bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px;
+  padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface);
+}
+.live { margin: 0; color: var(--muted); }
+.find { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-left: auto; }
+.find label { color: var(--muted); }
+.pair { display: inline-flex; align-items: center; gap: 8px; }
+.find .seg label { color: inherit; }
+input[type=search], input[type=number], select {
+  font: inherit; color: inherit; background: var(--bg);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; min-height: 36px;
+}
+input[type=search] { width: 18rem; max-width: 100%; }
+.seg { display: inline-flex; gap: 12px; border: 0; margin: 0; padding: 0; }
+.seg legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.seg label { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; }
+button {
+  font: inherit; color: #ffffff; background: var(--accent); border: 0; border-radius: 6px;
+  padding: 6px 14px; min-height: 36px; cursor: pointer;
+}
+@media (prefers-color-scheme: dark) { button { color: #0b1020; } }
+.notice { margin: 0; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
+iframe { flex: 1 1 auto; min-height: 0; width: 100%; border: 0; display: block; }
+.foot { display: flex; gap: 16px; padding: 8px 16px; border-top: 1px solid var(--border); font-size: 0.875rem; }
+
+/* The board. */
+.board { padding: 16px; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 12px; margin: 0; }
+.kpis div { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--surface); }
+.kpis div.warn { border-color: var(--warn); }
+.kpis dt { color: var(--muted); font-size: 0.875rem; }
+.kpis dd { margin: 2px 0 0; font-size: 1.5rem; }
+.kpis .of { font-size: 0.875rem; color: var(--muted); }
+.asof { color: var(--muted); font-size: 0.875rem; margin: 8px 0 0; }
+.alert { border: 1px solid var(--bad); border-left-width: 4px; border-radius: 6px; padding: 8px 12px; margin: 12px 0; }
+.empty { padding: 32px 0; text-align: center; color: var(--muted); }
+.domain { margin-top: 20px; }
+.meta { margin: 2px 0 8px; color: var(--muted); font-size: 0.875rem; }
+.count { color: var(--ok); margin-right: 8px; }
+.count.short { color: var(--warn); }
+.scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+table { border-collapse: collapse; width: 100%; }
+caption { text-align: left; font-weight: 600; padding: 8px 12px; }
+th, td { text-align: left; padding: 6px 12px; border-top: 1px solid var(--border); vertical-align: top; white-space: nowrap; }
+thead th { border-top: 0; color: var(--muted); font-weight: 400; font-size: 0.875rem; background: var(--surface); }
+tbody th { font-weight: 400; }
+th.addr { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: normal; overflow-wrap: anywhere; }
+th.addr a { display: inline-block; min-height: 24px; }
+/* The same columns in every domain's table, so they line up down the page;
+   below 56rem the table scrolls sideways instead of squeezing. */
+table.grid { table-layout: fixed; min-width: 56rem; }
+.c-addr { width: 19%; }
+.c-region { width: 9%; }
+.c-num { width: 8%; }
+.c-probe { width: 30%; }
+.c-state { width: 13%; }
+.num { text-align: right; }
+tr.attn > * { background: var(--attn); }
+tr.attn > th { box-shadow: inset 3px 0 0 var(--warn); }
+.st::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--muted); vertical-align: 1px; }
+.st.ok::before { background: var(--ok); }
+.st.bad { color: var(--bad); }
+.st.bad::before { background: var(--bad); }
+.st.warn { color: var(--warn); }
+.st.warn::before { background: var(--warn); }
+.sub { display: block; color: var(--muted); font-size: 0.8125rem; white-space: normal; max-width: 28rem; overflow-wrap: anywhere; }
+.none { color: var(--muted); }
+.pages { display: flex; align-items: center; justify-content: center; gap: 16px; margin: 20px 0 4px; }
+.pages a { display: inline-block; min-height: 24px; }
+
+/* The page of one address. */
+.detail main { max-width: 56rem; margin: 0 auto; padding: 16px; }
+.detail h1 { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; margin: 8px 0; }
+.override { margin-top: 24px; display: grid; gap: 8px; max-width: 36rem; }
+.override fieldset { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px 12px; margin: 0 0 8px; }
+.override legend { padding: 0 4px; font-weight: 600; }
+.choice { display: block; padding: 6px 0; }
+.choice .hint { display: block; margin-left: 24px; }
+.hint { color: var(--muted); font-size: 0.875rem; }
+.override input[type=number] { width: 8rem; }
+.actions { display: flex; align-items: center; gap: 16px; margin-top: 8px; }
+
+@media (max-width: 40rem) {
+  .find { margin-left: 0; }
+  input[type=search] { width: 100%; }
+  .board { padding: 12px; }
+}
+
+@media (forced-colors: active) {
+  .st::before { forced-color-adjust: none; background: CanvasText; }
+  tr.attn > th { box-shadow: none; border-left: 3px solid CanvasText; }
+}

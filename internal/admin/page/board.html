@@ -1,0 +1,59 @@
+{{define "board"}}<!doctype html>
+<html lang="en">
+<head>
+{{template "head" .}}
+{{- if .Live}}
+<meta http-equiv="refresh" content="{{.Refresh}}">{{end}}
+<title>{{if gt .Pages 1}}Page {{.Page}} of {{.Pages}}, {{end}}domains and backends</title>
+</head>
+<body class="board">
+<section class="summary" aria-label="Summary">
+  <dl class="kpis">
+    <div><dt>Domains</dt><dd>{{.Sum.Domains}}</dd></div>
+    <div><dt>Backends in rotation</dt><dd>{{.Sum.InRotation}} <span class="of">of {{.Sum.Backends}}</span></dd></div>
+    <div{{if .Sum.Attention}} class="warn"{{end}}><dt>Domains needing attention</dt><dd>{{.Sum.Attention}}</dd></div>
+    <div><dt>Addresses with an override</dt><dd>{{.Sum.Overrides}}</dd></div>
+  </dl>
+  <p class="asof">As of {{.Now}}. Configuration {{.Generation}}, loaded {{.Loaded}}.{{if not .Live}} Updates are paused.{{end}}</p>
+</section>
+{{if not .Ready}}<p class="alert" role="alert">gslbd is not ready. It is loading its configuration or shutting down, and DNS may not answer.</p>{{end}}
+{{if not .Domains}}
+<div class="empty">
+  {{if .Filtered}}<p>{{if .Q}}No domain or address matches “{{.Q}}”{{if .Attention}} among the domains needing attention{{end}}.{{else}}No domain needs attention.{{end}}</p>
+  <p><a href="{{.AllURL}}" target="_top">Show all domains</a></p>
+  {{else}}<p>The configuration has no domains.</p>{{end}}
+</div>
+{{end}}
+{{range .Domains}}
+<section class="domain" aria-labelledby="d{{.ID}}">
+  <h2 id="d{{.ID}}">{{.Name}}</h2>
+  <p class="meta"><span class="count{{if lt .InRotation .Total}} short{{end}}">{{.InRotation}} of {{.Total}} in rotation</span> TTL {{.TTL}} s, up to {{.MaxAnswers}} {{if eq .MaxAnswers 1}}answer{{else}}answers{{end}}{{if .Affinity}}, client affinity{{end}}{{if .FailOpen}}, fails open{{else}}, SERVFAIL when all are down{{end}}</p>
+  <div class="scroll" role="region" aria-labelledby="d{{.ID}}" tabindex="0">
+  <table class="grid" aria-labelledby="d{{.ID}}">
+    <colgroup><col class="c-addr"><col class="c-region"><col class="c-num"><col class="c-num"><col class="c-probe"><col class="c-state"><col class="c-state"></colgroup>
+    <thead><tr><th scope="col">Address</th><th scope="col">Region</th><th scope="col" class="num">Priority</th><th scope="col" class="num">Weight</th><th scope="col">Probe</th><th scope="col">DNS</th><th scope="col">Override</th></tr></thead>
+    <tbody>
+    {{range .Backends}}<tr{{if .Attention}} class="attn"{{end}}>
+      <th scope="row" class="addr"><a href="{{.URL}}" target="_top">{{.Addr}}</a></th>
+      <td>{{.Region}}</td>
+      <td class="num">{{.Priority}}</td>
+      <td class="num">{{.Weight}}</td>
+      <td><span class="st {{.ProbeClass}}">{{.Probe}}</span>{{with .ProbeDetail}}<span class="sub">{{.}}</span>{{end}}</td>
+      <td>{{if .Serving}}<span class="st ok">In rotation</span>{{else}}<span class="st bad">Out of rotation</span>{{end}}</td>
+      <td>{{with .Override}}<span class="st warn">{{.}}</span>{{else}}<span class="none">None</span>{{end}}</td>
+    </tr>
+    {{end}}</tbody>
+  </table>
+  </div>
+</section>
+{{end}}
+{{if gt .Pages 1}}
+<nav class="pages" aria-label="Pages">
+  {{with .PrevURL}}<a href="{{.}}" target="_top" rel="prev">Previous page</a>{{end}}
+  <span>Page {{.Page}} of {{.Pages}}</span>
+  {{with .NextURL}}<a href="{{.}}" target="_top" rel="next">Next page</a>{{end}}
+</nav>
+{{end}}
+</body>
+</html>
+{{end}}

@@ -1,0 +1,54 @@
+{{define "backend"}}<!doctype html>
+<html lang="en">
+<head>
+{{template "head" .}}
+<title>{{if .Error}}Not applied: {{end}}{{.Addr}}, gslbd</title>
+</head>
+<body class="detail">
+<main>
+<p><a href="{{.BackURL}}">Back to all domains</a></p>
+<h1>{{.Addr}}</h1>
+{{with .Error}}<p class="alert" role="alert">{{.}}</p>{{end}}
+{{if not .Listings}}
+<p>No domain lists this address in the running configuration.</p>
+{{else}}
+<p>Listed in {{.Count}} {{if eq .Count 1}}domain{{else}}domains{{end}}. An override applies in all of them. It is now <strong>{{.Now}}</strong>.</p>
+<div class="scroll" role="region" aria-label="Where it is listed" tabindex="0">
+<table>
+  <caption>Where it is listed</caption>
+  <thead><tr><th scope="col">Domain</th><th scope="col" class="num">Priority</th><th scope="col" class="num">Weight</th><th scope="col">Probe</th><th scope="col">DNS</th></tr></thead>
+  <tbody>
+  {{range .Listings}}<tr>
+    <th scope="row">{{.Domain}}</th>
+    <td class="num">{{.Priority}}</td>
+    <td class="num">{{.Weight}}</td>
+    <td><span class="st {{.ProbeClass}}">{{.Probe}}</span>{{with .ProbeDetail}}<span class="sub">{{.}}</span>{{end}}</td>
+    <td>{{if .Serving}}<span class="st ok">In rotation</span>{{else}}<span class="st bad">Out of rotation</span>{{end}}</td>
+  </tr>
+  {{end}}</tbody>
+</table>
+</div>
+{{if .More}}<p class="sub">And {{.More}} more {{if eq .More 1}}domain{{else}}domains{{end}}.</p>{{end}}
+
+<form class="override" method="post" action="{{.FormURL}}">
+  <fieldset>
+    <legend>State</legend>
+    {{range .States}}<label class="choice"><input type="radio" name="state" value="{{.Value}}" aria-describedby="h-{{.Value}}"{{if .Checked}} checked{{end}}> {{.Label}}<span class="hint" id="h-{{.Value}}">{{.Hint}}</span></label>
+    {{end}}
+  </fieldset>
+  <label for="weight">Weight, in percent of the weight each domain configures</label>
+  <input id="weight" name="weight" type="number" inputmode="numeric" min="0" max="{{.MaxWeight}}" step="1" value="{{.Weight}}" required aria-describedby="h-weight">
+  <span class="hint" id="h-weight">100 keeps the configured weight. 0 takes it out of rotation. At most {{.MaxWeight}}.</span>
+  <input type="hidden" name="was_state" value="{{.WasState}}">
+  <input type="hidden" name="was_weight" value="{{.WasWeight}}">
+  {{range .Keep}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
+  {{end}}<div class="actions">
+    <button type="submit">Apply override</button>
+    <a href="{{.BackURL}}">Cancel</a>
+  </div>
+</form>
+{{end}}
+</main>
+</body>
+</html>
+{{end}}
