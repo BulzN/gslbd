@@ -34,6 +34,7 @@ type Config struct {
 
 	Telemetry Telemetry `yaml:"telemetry"`
 	Dnstap    Dnstap    `yaml:"dnstap"`
+	Anycast   Anycast   `yaml:"anycast"`
 	RateLimit RateLimit `yaml:"rate_limit"`
 	Lifecycle Lifecycle `yaml:"lifecycle"`
 	XDP       XDP       `yaml:"xdp"`
@@ -97,6 +98,19 @@ type Dnstap struct {
 	// Identity is the dnstap identity field. Empty: not sent (RFC 5001 3.1's
 	// advice for NSID, not to leak host names, applies here as well).
 	Identity string `yaml:"identity"`
+}
+
+// Anycast puts a route to each prefix into a kernel routing table while
+// gslbd is ready and its DNS self-check answers, for the host's BGP daemon
+// to export, and takes them out otherwise. The routes go through a TUN
+// device that dies with the process. Linux, CAP_NET_ADMIN and
+// /dev/net/tun. Changes need a restart.
+type Anycast struct {
+	Prefixes []string `yaml:"prefixes"` // the DNS service addresses, e.g. 192.0.2.53/32
+	Table    uint32   `yaml:"table"`    // default 100
+	Interval Duration `yaml:"interval"` // self-check period, default 1s
+
+	PrefixList []netip.Prefix `yaml:"-"` // parsed from Prefixes
 }
 
 // RateLimit is DNS Response Rate Limiting (BIND's RRL, SSAC SAC065):
@@ -401,6 +415,8 @@ func (c *Config) applyDefaults() {
 	setDefault(&c.Health.MaxInFlight, 256)
 	setDefault(&c.Health.StartupWait, Duration(5*time.Second))
 	setDefault(&c.Telemetry.ExportInterval, Duration(10*time.Second))
+	setDefault(&c.Anycast.Table, 100)
+	setDefault(&c.Anycast.Interval, Duration(time.Second))
 	setDefault(&c.DNS.ShedAfter, Duration(time.Second))
 	if x := &c.XDP; x.Interface != "" {
 		setDefault(&x.Mode, "auto")
@@ -517,6 +533,20 @@ func (c *Config) validate() error {
 	}
 	if e := c.Telemetry.OTLPEndpoint; e != "" && !strings.HasPrefix(e, "http://") && !strings.HasPrefix(e, "https://") {
 		fail("telemetry.otlp_endpoint %q: must be an http(s) URL", e)
+	}
+	for _, s := range c.Anycast.Prefixes {
+		p, err := netip.ParsePrefix(s)
+		switch {
+		case err != nil:
+			fail("anycast.prefixes %q: %v", s, err)
+		case p != p.Masked():
+			fail("anycast.prefixes %q: host bits set (did you mean %s?)", s, p.Masked())
+		default:
+			c.Anycast.PrefixList = append(c.Anycast.PrefixList, p)
+		}
+	}
+	if t := c.Anycast.Table; len(c.Anycast.Prefixes) > 0 && (t == 0 || t >= 253 && t <= 255) {
+		fail("anycast.table %d: a routing table of its own, not 0, default (253), main (254) or local (255)", t)
 	}
 	if a := c.Dnstap.Address; a != "" && !strings.HasPrefix(a, "/") {
 		if _, _, err := net.SplitHostPort(a); err != nil {

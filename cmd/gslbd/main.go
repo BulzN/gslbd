@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/BulzN/gslbd/internal/admin"
+	"github.com/BulzN/gslbd/internal/anycast"
 	"github.com/BulzN/gslbd/internal/config"
 	"github.com/BulzN/gslbd/internal/dnsserver"
 	"github.com/BulzN/gslbd/internal/dnstap"
@@ -226,6 +227,24 @@ func run() error {
 	stopDNSSEC := make(chan struct{})
 	defer close(stopDNSSEC)
 	go d.dnssecLoop(stopDNSSEC)
+	var speaker *anycast.Speaker
+	if ac := cfg.Anycast; len(ac.PrefixList) > 0 {
+		tun, err := anycast.OpenTUN(ac.Table, ac.PrefixList)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tun.Close() }() // also on a crash: the kernel deletes the device and its routes
+		speaker = anycast.NewSpeaker(tun, ac.PrefixList, log)
+		reg.Register(speaker.Collect)
+		checks := speaker.Checker(ac.Interval.D(), isReady.Load, dnsSelfCheck(dns, cfg))
+		// One check before reporting ready, so in a SIGUSR2 upgrade this
+		// process's routes are in before the old process takes its out.
+		checks.Step(context.Background())
+		actx, stopAnycast := context.WithCancel(context.Background())
+		defer stopAnycast()
+		go checks.Run(actx)
+		log.Info("anycast", "device", tun.Name(), "table", ac.Table, "prefixes", ac.PrefixList, "announced", speaker.Announced())
+	}
 	log.Info("gslbd started", "admin", admLn.Addr().String(), "domains", len(cfg.Domains), "pid", os.Getpid(), "fips140", fips140.Enabled())
 	in.signalReady()
 
@@ -275,6 +294,9 @@ loop:
 			break loop
 		default:
 			isReady.Store(false)
+			if speaker != nil {
+				speaker.Stop() // the network moves resolvers away while we still answer
+			}
 			if dl := cfg.Lifecycle.ShutdownDelay.D(); dl > 0 {
 				// Keep answering while load balancers notice /readyz failing.
 				log.Info("shutting down after the drain delay", "signal", sig.String(), "delay", dl)

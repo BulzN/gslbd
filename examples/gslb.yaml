@@ -44,6 +44,11 @@ lifecycle:
   watch_interval: 0s        # Kubernetes: 10s, to pick up ConfigMap updates
   # pins_file: /var/lib/gslbd/pins.json   # keep operator pins across restarts
 
+# anycast:                  # Linux: routes for the host's BGP daemon to export
+#   prefixes: [192.0.2.53/32]  # the service addresses, also on lo
+#   table: 100               # kernel table BIRD/FRR reads (see README, Run)
+#   interval: 1s             # DNS self-check period
+
 # dnstap:                   # every answered query to a dnstap collector
 #   address: /run/dnstap.sock  # unix socket, or host:port over TCP
 #   identity: ns1            # not sent unless set

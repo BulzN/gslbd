@@ -10,7 +10,7 @@ DOCKER     := docker run $(RUN_FLAGS) $(TEST_IMAGE)
 # apparmor=unconfined: Docker's default AppArmor profile denies the mount that
 # ip netns add needs, even with CAP_SYS_ADMIN (Ubuntu hosts, CI included).
 PRIV       := docker run --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON --cap-add SYS_ADMIN \
-	--security-opt apparmor=unconfined $(RUN_FLAGS) $(TEST_IMAGE)
+	--security-opt apparmor=unconfined --device /dev/net/tun $(RUN_FLAGS) $(TEST_IMAGE)
 
 .PHONY: all test lint fuzz bench dst determinism test-image e2e e2e-local loadtest chaos generate corpus image k8s-e2e vuln sbom check
 
@@ -80,7 +80,7 @@ loadtest: test-image
 # pre-filter (BPF_PROG_TEST_RUN, attach to lo): needs CAP_NET_ADMIN,
 # CAP_BPF and iproute2, so it runs in a container with those capabilities.
 chaos: test-image
-	$(PRIV) sh -c 'go test -count=1 -v ./internal/xdpfilter && go test -count=1 -v -run "Chaos|XDP" ./e2e'
+	$(PRIV) sh -c 'go test -count=1 -v ./internal/xdpfilter ./internal/anycast && go test -count=1 -v -run "Chaos|XDP" ./e2e'
 
 # Regenerate the scapy packet corpus of the XDP filter. The expectations in
 # internal/xdpfilter/testdata/corpus.py are written by hand, the packets by
