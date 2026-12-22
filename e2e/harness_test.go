@@ -240,6 +240,8 @@ type statusDoc struct {
 		Backends []struct {
 			Addr          string  `json:"addr"`
 			Up            bool    `json:"up"`
+			Checked       bool    `json:"checked"`
+			LocalUp       bool    `json:"local_up"`
 			Pin           string  `json:"pin"`
 			WeightPercent int     `json:"weight_percent"`
 			Answers       uint64  `json:"answers"`
@@ -247,7 +249,8 @@ type statusDoc struct {
 			WeightShare   float64 `json:"weight_share"`
 			Region        string  `json:"region"`
 			Health        *struct {
-				Error string `json:"error"`
+				Checked bool   `json:"checked"`
+				Error   string `json:"error"`
 			} `json:"health"`
 		} `json:"backends"`
 	} `json:"domains"`

@@ -99,7 +99,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	d := &daemon{log: log, checker: health.NewChecker(cfg.Health.MaxInFlight, log), resign: make(chan struct{}, 1), pins: pins}
+	d := &daemon{log: log, checker: health.NewChecker(cfg.Health.MaxInFlight, log), resign: make(chan struct{}, 1), pins: pins, peerDown: map[string]bool{}}
 	defer d.checker.Close()
 	reg := &telemetry.Registry{}
 	reg.Register(d.checker.Collect)
@@ -215,7 +215,7 @@ func run() error {
 		BaseContext: func(net.Listener) context.Context { return baseCtx },
 		Handler: admin.Handler(admin.Options{
 			Snap: &d.snap, Registry: reg, Ready: &isReady, Live: dnsSelfCheck(dns, cfg),
-			Generations: d.generations, Use: d.use, QueryLog: dns.QueryLog(), Pins: pins,
+			Generations: d.generations, Use: d.use, QueryLog: dns.QueryLog(), Pins: pins, Log: log,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
@@ -324,15 +324,17 @@ loop:
 // is kept, compiled and checked, so switching back to a previous one is
 // instant and needs no file. mu serialises SIGHUP reloads with API calls.
 type daemon struct {
-	log     *slog.Logger
-	checker *health.Checker
-	snap    atomic.Pointer[state.Snapshot]
-	reloads [2]atomic.Uint64                 // applied, rejected
-	xdp     atomic.Pointer[xdpfilter.Filter] // nil when off or handed over
-	secrets cookieSecrets                    // the DNS server's cookie secrets, fixed at start
-	resign  chan struct{}                    // wakes the DNSSEC loop when a snapshot is applied
-	pins    *state.Pins                      // operator overrides, shared by every generation
-	seen    atomic.Value                     // digest of the configuration file last read
+	log       *slog.Logger
+	checker   *health.Checker
+	snap      atomic.Pointer[state.Snapshot]
+	reloads   [2]atomic.Uint64                 // applied, rejected
+	peerReads [2]atomic.Uint64                 // quorum reads of a peer: ok, failed
+	peerDown  map[string]bool                  // peers whose last read failed; quorumLoop only
+	xdp       atomic.Pointer[xdpfilter.Filter] // nil when off or handed over
+	secrets   cookieSecrets                    // the DNS server's cookie secrets, fixed at start
+	resign    chan struct{}                    // wakes the DNSSEC loop when a snapshot is applied
+	pins      *state.Pins                      // operator overrides, shared by every generation
+	seen      atomic.Value                     // digest of the configuration file last read
 
 	mu     sync.Mutex
 	gen    uint64       // last generation id handed out
@@ -353,6 +355,8 @@ func (d *daemon) collect(add func(telemetry.Metric)) {
 	attr := func(v string) []telemetry.Attr { return []telemetry.Attr{{Key: "result", Value: v}} }
 	add(telemetry.Metric{Name: "gslb.config.reloads", Unit: "{reload}", Help: "Configuration reloads by result.", Kind: telemetry.Sum,
 		Points: []telemetry.Point{{Attrs: attr("applied"), Value: int64(d.reloads[0].Load())}, {Attrs: attr("rejected"), Value: int64(d.reloads[1].Load())}}}) //nolint:gosec // small
+	add(telemetry.Metric{Name: "gslb.quorum.peer_reads", Unit: "{read}", Help: "Reads of a peer's probe verdicts (health.peers) by result. A failed read is an abstention.", Kind: telemetry.Sum,
+		Points: []telemetry.Point{{Attrs: attr("ok"), Value: int64(d.peerReads[0].Load())}, {Attrs: attr("failed"), Value: int64(d.peerReads[1].Load())}}}) //nolint:gosec // small
 }
 
 // apply makes cfg the running configuration as a new generation.
