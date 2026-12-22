@@ -77,13 +77,13 @@ func TestRampupShareIsLinear(t *testing.T) {
 			bs, sel := rampBackends(t, r, tc.w, tc.rest...)
 			_, up, _, rp := sel.group(bs, 0)
 			sum := sel.total(bs, up, &rp)
-			got := float64(sel.weight(&bs[0], &rp)) / float64(sum)
+			got := float64(sel.weight(&bs[0], sel.eligible(&bs[0]), &rp)) / float64(sum)
 			if want := r * full; math.Abs(got-want) > 1e-6 {
 				t.Errorf("%s at r=%.2f: share %.6f, want %.6f", tc.name, r, got, want)
 			}
 			var total float64
 			for i := range bs {
-				total += float64(sel.weight(&bs[i], &rp)) / float64(sum)
+				total += float64(sel.weight(&bs[i], sel.eligible(&bs[i]), &rp)) / float64(sum)
 			}
 			if math.Abs(total-1) > 1e-6 {
 				t.Errorf("%s at r=%.2f: shares add up to %.6f", tc.name, r, total)

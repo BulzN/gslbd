@@ -28,10 +28,10 @@ What is missing is missing on purpose, or it is still on the roadmap.
   logs are rate limited per target
 - Slow start after recovery (`rampup`) and a warm standby share (`warmup`),
   both from Vinyl Cache's shard director
-- Operator pins at run time, without a config change, drain a backend, or
-  force one up, with `PUT /api/v1/pins/<address>`. They are kept in a file and
-  survive reloads, restarts and upgrades (HAProxy's `set server state`,
-  Vinyl's `backend.set_health`)
+- Operator overrides at run time, without a config change: drain a backend,
+  force it up or down, or scale its weight, with `PUT /api/v1/pins/<address>`.
+  They are kept in a file and survive reloads, restarts and upgrades
+  (HAProxy's `set server state` and `set weight`, gdnsd's `admin_state`)
 - Health checks that can look at the body (`expect_body`) and that probe
   faster while a backend is changing state (`fast_interval`), both from
   HAProxy
@@ -244,6 +244,7 @@ It runs on Linux only. On macOS, `make e2e` runs it in Docker.
 | Scapy packets and a flood through real kernel ipip, sit, ip6tnl, wireguard and vxlan devices with the filter attached, and a cookie resolver kept alive. GRE is refused by this kernel and only covered by the corpus | `TestXDPTunnelPackets`, `TestXDPTunnelFlood` |
 | The same rendezvous vectors on six architectures, including big endian and 32 bit | `TestVectors`, `make determinism` |
 | Pins drain or force a backend at once, the drained one stays out even when failing open, and pins survive a reload and a restart | `TestBackendPins` |
+| A weight override splits answers as computed, a down pin comes back when failing open like a real outage, cross-site and rebound-host requests are refused, and overrides survive a restart | `TestBackendOverrides` |
 | Rendezvous movement, a failure moves only its own clients, an addition takes only for itself, weights only move clients one way, shares match weights, order does not matter, several answers lose only the failed one | `TestMovement*` |
 | A 200 whose body lacks `expect_body` is down, and comes back with the body | `TestHealthExpectBody` |
 | `fast_interval` confirms a failure in about one interval, against three without it | `TestHealthFastInterval` |
@@ -1099,10 +1100,26 @@ container uses [deploy/compose.yaml](deploy/compose.yaml). Kubernetes is
     `/api/v1/log`, `/api/v1/config/generations`, `/debug/pprof/`
   - write, accepted from loopback clients only (KINDNS, restrict management
     access), `POST /api/v1/config/use`, and
-    `PUT /api/v1/pins/<address>?state=auto|up|drain`. `GET /api/v1/pins`
-    lists what is pinned. Set `lifecycle.pins_file` to keep pins across
-    restarts, otherwise a restart clears them. Pins are per process, so on
-    several nodes set them on each one.
+    `PUT /api/v1/pins/<address>?state=auto|up|drain|down&weight=<percent>`.
+    A parameter left out keeps its value. `GET /api/v1/pins` lists every
+    override as `{"<address>": {"state": "drain", "weight": 100}}`.
+    - `drain` never answers the address and takes it out of `up_threshold`.
+    - `down` answers as if its probe failed. It counts against
+      `up_threshold` and comes back when the domain fails open, so it
+      rehearses a failover the way a real outage runs it.
+    - `weight` is a percent (0 to 1000) of the configured weight of every
+      backend with that address, so it means the same in domains that weigh
+      it differently. 0 drains. `gslb_backends_reweighted` counts the
+      addresses that are not at 100%, so a forgotten override can alert.
+
+    Set `lifecycle.pins_file` to keep overrides across restarts, otherwise a
+    restart clears them. An entry at weight 100 is written as a bare state
+    string, the 0.1 format, so a rollback to 0.1 can read the file.
+    Overrides are per process, so on several nodes set them on each one.
+    A write must name the server by IP address or `localhost` in `Host`,
+    and requests a browser marks cross-site are refused, so a web page
+    cannot use an operator's browser (or a host name rebound to
+    127.0.0.1) to change anything.
 - **Configuration in CUE.** see [examples/gslb.cue](examples/gslb.cue).
   Comprehensions generate a domain per service and a backend per site.
   Operators can validate without gslbd.
@@ -1145,9 +1162,9 @@ exists.
    withdraw them when gslbd is unhealthy or not ready. DNS TTLs and resolver
    caching put a floor on DNS failover. Anycast moves the DNS servers
    themselves.
-3. **A write API with persisted overrides** (drain, force down, weights). This
-   is the base for the UI and a Kubernetes controller. It's gdnsd's
-   `admin_state` idea with an API in front.
+3. **A write API with persisted overrides.** Done. Drain, force up, force
+   down and weight, per address, in `PUT /api/v1/pins/<address>`, kept in
+   `lifecycle.pins_file`. It's gdnsd's `admin_state` with an API in front.
 4. **AF_XDP data path and CBPF CPU steering**, measured on real NICs with
    dnsperf. Precomputed O(1) selection tables come with it (needed anyway
    for pools above ~16 backends with affinity).

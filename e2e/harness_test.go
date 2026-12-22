@@ -238,14 +238,15 @@ type statusDoc struct {
 	Domains    []struct {
 		Name     string `json:"name"`
 		Backends []struct {
-			Addr        string  `json:"addr"`
-			Up          bool    `json:"up"`
-			Pin         string  `json:"pin"`
-			Answers     uint64  `json:"answers"`
-			AnswerShare float64 `json:"answer_share"`
-			WeightShare float64 `json:"weight_share"`
-			Region      string  `json:"region"`
-			Health      *struct {
+			Addr          string  `json:"addr"`
+			Up            bool    `json:"up"`
+			Pin           string  `json:"pin"`
+			WeightPercent int     `json:"weight_percent"`
+			Answers       uint64  `json:"answers"`
+			AnswerShare   float64 `json:"answer_share"`
+			WeightShare   float64 `json:"weight_share"`
+			Region        string  `json:"region"`
+			Health        *struct {
 				Error string `json:"error"`
 			} `json:"health"`
 		} `json:"backends"`

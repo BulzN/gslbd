@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -100,9 +102,7 @@ func Handler(o Options) http.Handler {
 		writeJSON(w, o.Generations())
 	})
 	mux.HandleFunc("POST /api/v1/config/use", func(w http.ResponseWriter, r *http.Request) {
-		if !fromLoopback(r) {
-			// ICANN KINDNS platform hardening: restrict management access.
-			http.Error(w, "configuration changes are accepted from loopback only", http.StatusForbidden)
+		if !writable(w, r) {
 			return
 		}
 		id, err := strconv.ParseUint(r.URL.Query().Get("generation"), 10, 64)
@@ -116,15 +116,16 @@ func Handler(o Options) http.Handler {
 		}
 		writeJSON(w, o.Generations())
 	})
-	// Backend pins, HAProxy's "set server state" and Vinyl's
-	// backend.set_health: PUT /api/v1/pins/<address>?state=auto|up|drain.
-	// The address is pinned in every domain that lists it.
+	// Operator overrides of a backend address, in every domain that lists
+	// it (HAProxy's "set server state" and "set weight", gdnsd's
+	// admin_state): PUT /api/v1/pins/<address>?state=auto|up|drain|down
+	// &weight=<percent of the configured weight>. A parameter left out keeps
+	// its value. The answer is every override in place.
 	mux.HandleFunc("GET /api/v1/pins", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, o.Pins.List())
 	})
 	mux.HandleFunc("PUT /api/v1/pins/{addr}", func(w http.ResponseWriter, r *http.Request) {
-		if !fromLoopback(r) {
-			http.Error(w, "pins are accepted from loopback only", http.StatusForbidden)
+		if !writable(w, r) {
 			return
 		}
 		a, err := netip.ParseAddr(r.PathValue("addr"))
@@ -132,16 +133,35 @@ func Handler(o Options) http.Handler {
 			http.Error(w, "addr: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		pin, ok := state.ParsePin(r.URL.Query().Get("state"))
-		if !ok {
-			http.Error(w, "state: one of auto, up, drain", http.StatusBadRequest)
+		args := r.URL.Query()
+		if !args.Has("state") && !args.Has("weight") {
+			http.Error(w, "give state, weight or both", http.StatusBadRequest)
+			return
+		}
+		pin, ok := state.ParsePin(args.Get("state"))
+		if args.Has("state") && !ok {
+			http.Error(w, "state: one of auto, up, drain, down", http.StatusBadRequest)
+			return
+		}
+		pct, err := strconv.ParseUint(args.Get("weight"), 10, 32)
+		if args.Has("weight") && (err != nil || pct > state.MaxWeightPercent) {
+			http.Error(w, "weight: percent of the configured weight, 0 to "+strconv.Itoa(state.MaxWeightPercent), http.StatusBadRequest)
 			return
 		}
 		if !snap.Load().HasBackend(a) {
 			http.Error(w, "no domain lists "+a.String(), http.StatusNotFound)
 			return
 		}
-		if err := o.Pins.Set(a, pin); err != nil {
+		err = o.Pins.Update(a, func(v state.Override) state.Override {
+			if args.Has("state") {
+				v.State = pin
+			}
+			if args.Has("weight") {
+				v.Weight = uint32(pct)
+			}
+			return v
+		})
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -175,12 +195,31 @@ func Handler(o Options) http.Handler {
 	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
-	return mux
+	// A browser on the operator's machine must not be usable to change
+	// anything from another site's page (CSRF).
+	return http.NewCrossOriginProtection().Handler(mux)
 }
 
-func fromLoopback(r *http.Request) bool {
+// writable admits a request that changes state, or answers 403. It must come
+// from loopback (ICANN KINDNS platform hardening: restrict management access)
+// and name this server by an IP address or "localhost": a page whose host
+// name an attacker re-points at 127.0.0.1 (DNS rebinding) is same-origin to
+// the browser, so the cross-origin check alone would let it through.
+func writable(w http.ResponseWriter, r *http.Request) bool {
 	ap, err := netip.ParseAddrPort(r.RemoteAddr)
-	return err == nil && ap.Addr().Unmap().IsLoopback()
+	if err != nil || !ap.Addr().Unmap().IsLoopback() {
+		http.Error(w, "changes are accepted from loopback only", http.StatusForbidden)
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+	}
+	if _, err := netip.ParseAddr(strings.Trim(host, "[]")); err != nil && host != "localhost" {
+		http.Error(w, "changes need a Host header that is an IP address or localhost", http.StatusForbidden)
+		return false
+	}
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -219,6 +258,8 @@ type BackendStatus struct {
 	Up       bool   `json:"up"`            // what DNS is serving (majority, when peers are set)
 	LocalUp  bool   `json:"local_up"`      // this process's probe; peers vote on this, not on up
 	Pin      string `json:"pin,omitempty"` // operator override, absent on auto
+	// The operator's weight override, in percent of weight; 100 when none.
+	WeightPercent uint32 `json:"weight_percent"`
 	// With affinity only: estimated first answers since the configuration
 	// was loaded, the share of the domain's answers that is, and the share
 	// its weight asks for among the backends of its priority and family.
@@ -237,9 +278,10 @@ func status(s *state.Snapshot) Status {
 			first := len(ds.Backends)
 			for i := range bs {
 				b := &bs[i]
-				st := BackendStatus{Addr: b.Addr.String(), Weight: b.Weight, Priority: b.Priority, Region: s.RegionName(b.Region), Up: b.Up(), LocalUp: true}
-				if pin := b.Pin(); pin != state.PinAuto {
-					st.Pin = pin.String()
+				ov := b.Override()
+				st := BackendStatus{Addr: b.Addr.String(), Weight: b.Weight, Priority: b.Priority, Region: s.RegionName(b.Region), Up: b.Up(), LocalUp: true, WeightPercent: ov.Weight}
+				if ov.State != state.PinAuto {
+					st.Pin = ov.State.String()
 				}
 				if b.Health != nil {
 					info := b.Health.Info()
@@ -262,15 +304,17 @@ func shares(out []BackendStatus, bs []state.Backend) {
 	weight := map[uint32]uint64{} // by priority
 	for i := range bs {
 		answers += out[i].Answers
-		weight[bs[i].Priority] += uint64(bs[i].Weight)
+		w, _ := bs[i].Live()
+		weight[bs[i].Priority] += w
 	}
 	if answers == 0 {
 		return
 	}
 	for i := range bs {
 		out[i].AnswerShare = float64(out[i].Answers) / float64(answers)
-		if w := weight[bs[i].Priority]; w > 0 {
-			out[i].WeightShare = float64(bs[i].Weight) / float64(w)
+		if total := weight[bs[i].Priority]; total > 0 {
+			w, _ := bs[i].Live()
+			out[i].WeightShare = float64(w) / float64(total)
 		}
 	}
 }

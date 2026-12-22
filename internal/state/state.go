@@ -87,7 +87,7 @@ type Backend struct {
 	Region   uint16         // 0: none
 	Health   *health.Status // nil: not checked, always up
 	hash     uint64         // of Addr, for rendezvous hashing
-	pin      *atomic.Uint32 // operator override, see Pin, nil for none
+	pin      *atomic.Uint32 // operator override, see Override, nil for none
 	picks    *atomic.Uint64 // sampled first answers, with affinity only, see Answers
 }
 
@@ -108,28 +108,38 @@ func (b *Backend) Answers() uint64 {
 
 // Up reports whether the backend may be answered.
 func (b *Backend) Up() bool {
-	_, up := b.live()
-	return up
+	w, up := b.Live()
+	return w > 0 && up
 }
 
-// live reads the pin once and returns whether the backend is drained (takes
-// no part in answers: weight 0 or an operator's drain) and whether it is up.
-// The selection loops call it per backend, so it is kept to one pin load.
-func (b *Backend) live() (drained, up bool) {
-	pin := b.Pin()
-	if b.Weight == 0 || pin == PinDrain {
-		return true, false
+// Live reads the operator's override once and returns the backend's
+// effective weight and whether it is up. The weight is the configured one
+// times the override's percent: 0 means the backend takes no part in answers
+// (configured weight 0, weight override 0, or a drain). Only ratios of these
+// weights mean anything. The selection loops call it per backend, so it is
+// kept to one atomic load.
+func (b *Backend) Live() (weight uint64, up bool) {
+	v := noOverrideCell
+	if b.pin != nil {
+		v = b.pin.Load()
 	}
-	return false, pin == PinUp || b.Health == nil || b.Health.Up()
+	pin := Pin(v & 0xff)
+	if pin == PinDrain {
+		return 0, false
+	}
+	return uint64(b.Weight) * uint64(v>>8), pin == PinUp || pin != PinDown && (b.Health == nil || b.Health.Up())
 }
 
-// Pin returns the operator's override of the backend.
-func (b *Backend) Pin() Pin {
+// Override returns what the operator set on the backend's address.
+func (b *Backend) Override() Override {
 	if b.pin == nil {
-		return PinAuto
+		return NoOverride
 	}
-	return Pin(b.pin.Load())
+	return overrideOf(b.pin.Load())
 }
+
+// Pin returns the operator's pin of the backend.
+func (b *Backend) Pin() Pin { return b.Override().State }
 
 // HasBackend reports whether any domain lists the address.
 func (s *Snapshot) HasBackend(a netip.Addr) bool {
@@ -272,9 +282,13 @@ type selector struct {
 	now      int64   // health.Mono(), with rampup
 }
 
-func (s *selector) eligible(b *Backend) bool {
-	drained, up := b.live()
-	return !drained && (s.region == 0 || b.Region == s.region) && (s.all || up)
+// eligible returns the backend's effective weight if it may be picked in
+// this pass, else 0.
+func (s *selector) eligible(b *Backend) uint64 {
+	if w, up := b.Live(); (s.region == 0 || b.Region == s.region) && (s.all || up) {
+		return w
+	}
+	return 0
 }
 
 // ramp describes how slow start shapes the weights of one priority group.
@@ -313,23 +327,24 @@ func (s *selector) fraction(b *Backend) float64 {
 	return 1
 }
 
-// weight is the backend's weight for picking, see ramp. Without ramping it
-// is the configured weight scaled by 1024, so both cases are integers.
-func (s *selector) weight(b *Backend, rp *ramp) uint64 {
+// weight is the picking weight of a backend whose effective weight is w,
+// see ramp. Without ramping it is w scaled by 1024, so both cases are
+// integers.
+func (s *selector) weight(b *Backend, w uint64, rp *ramp) uint64 {
 	if !rp.on {
-		return uint64(b.Weight) << 10
+		return w << 10
 	}
-	return s.rampWeight(b, rp)
+	return s.rampWeight(b, w, rp)
 }
 
 // rampWeight is weight for a group where some backend is ramping. It is kept
 // apart so that weight stays small enough to be inlined.
-func (s *selector) rampWeight(b *Backend, rp *ramp) uint64 {
+func (s *selector) rampWeight(b *Backend, w uint64, rp *ramp) uint64 {
 	share := rp.rest
 	if r := s.fraction(b); r < 1 {
 		share = r * rp.invUp
 	}
-	return max(1, uint64(share*float64(b.Weight)*rampScale))
+	return max(1, uint64(share*float64(w)*rampScale))
 }
 
 // sumWeights is the total picking weight of the eligible backends of tier,
@@ -338,14 +353,15 @@ func (s *selector) rampWeight(b *Backend, rp *ramp) uint64 {
 func (s *selector) sumWeights(tier []Backend, rp *ramp) uint64 {
 	var sum uint64
 	for i := range tier {
-		if b := &tier[i]; s.eligible(b) {
-			sum += s.weight(b, rp)
+		b := &tier[i]
+		if w := s.eligible(b); w > 0 {
+			sum += s.weight(b, w, rp)
 		}
 	}
 	return sum
 }
 
-// total is the picking weight of a tier whose configured weight up is up.
+// total is the picking weight of a tier whose effective weight up is up.
 func (s *selector) total(tier []Backend, up uint64, rp *ramp) uint64 {
 	if rp.on {
 		return s.sumWeights(tier, rp)
@@ -354,29 +370,29 @@ func (s *selector) total(tier []Backend, up uint64, rp *ramp) uint64 {
 }
 
 // group scans the priority group starting at i. It returns its end, the up
-// and total configured weight (for up_threshold), and how slow start shapes
+// and total effective weight (for up_threshold), and how slow start shapes
 // its weights.
 func (s *selector) group(bs []Backend, i int) (j int, up, total uint64, rp ramp) {
 	var ramping float64 // sum of r x weight over the backends that are ramping
 	var settled uint64  // weight of the backends that are up and not ramping
 	for j = i; j < len(bs) && bs[j].Priority == bs[i].Priority; j++ {
 		b := &bs[j]
-		drained, isUp := b.live()
-		if drained || (s.region != 0 && b.Region != s.region) {
+		w, isUp := b.Live()
+		if w == 0 || (s.region != 0 && b.Region != s.region) {
 			continue // drained or out of region: not part of this group
 		}
-		total += uint64(b.Weight)
+		total += w
 		if !s.all && !isUp {
 			continue
 		}
-		up += uint64(b.Weight)
+		up += w
 		if s.rampup > 0 {
 			if r := s.fraction(b); r < 1 {
 				rp.on = true
-				ramping += r * float64(b.Weight)
+				ramping += r * float64(w)
 				continue
 			}
-			settled += uint64(b.Weight)
+			settled += w
 		}
 	}
 	if rp.on {
@@ -420,9 +436,10 @@ func (s *selector) pickTier(tier []Backend, sum uint64, k int, dst []netip.Addr,
 	start := -1
 	r := rand.Uint64N(sum)
 	for i := range tier {
-		if b := &tier[i]; s.eligible(b) {
+		b := &tier[i]
+		if w := s.eligible(b); w > 0 {
 			start = i
-			w := s.weight(b, rp)
+			w = s.weight(b, w, rp)
 			if r < w {
 				break
 			}
@@ -433,7 +450,7 @@ func (s *selector) pickTier(tier []Backend, sum uint64, k int, dst []netip.Addr,
 		return dst // everything flipped down since pick summed the weights
 	}
 	for n := 0; n < len(tier) && k > 0; n++ {
-		if b := &tier[(start+n)%len(tier)]; s.eligible(b) {
+		if b := &tier[(start+n)%len(tier)]; s.eligible(b) > 0 {
 			dst = append(dst, b.Addr)
 			k--
 		}
@@ -462,10 +479,11 @@ func (s *selector) pickRank(tier []Backend, k int, dst []netip.Addr, rp *ramp) [
 	n := 0
 	for i := range tier {
 		b := &tier[i]
-		if !s.eligible(b) {
+		w := s.eligible(b)
+		if w == 0 {
 			continue
 		}
-		c := scored{w: s.weight(b, rp), l: negLn(mix(s.key^b.hash) >> 11), b: b}
+		c := scored{w: s.weight(b, w, rp), l: negLn(mix(s.key^b.hash) >> 11), b: b}
 		if n == k && !c.beats(&top[k-1]) { //nolint:gosec // 1 <= k <= len(top), checked above
 			continue
 		}
@@ -505,8 +523,9 @@ func mix(x uint64) uint64 {
 // 2 + 3 + 1 series however many domains there are).
 func (s *Snapshot) Collect(add func(telemetry.Metric)) {
 	var up, down int64
-	var states [3]int64 // healthy, degraded, down
-	var pinned [3]int64 // by Pin
+	var states [3]int64             // healthy, degraded, down
+	var pinned [len(pinNames)]int64 // by Pin
+	var reweighted int64
 	for _, d := range s.Domains {
 		var du, dd int64
 		for _, bs := range [2][]Backend{d.V4, d.V6} {
@@ -516,8 +535,10 @@ func (s *Snapshot) Collect(add func(telemetry.Metric)) {
 				} else {
 					dd++
 				}
-				if pin := bs[i].Pin(); pin != PinAuto {
-					pinned[pin]++
+				o := bs[i].Override()
+				pinned[o.State]++
+				if o.Weight != NoOverride.Weight {
+					reweighted++
 				}
 			}
 		}
@@ -532,8 +553,10 @@ func (s *Snapshot) Collect(add func(telemetry.Metric)) {
 		}
 	}
 	attr := func(v string) []telemetry.Attr { return []telemetry.Attr{{Key: "state", Value: v}} }
-	add(telemetry.Metric{Name: "gslb.backends.pinned", Unit: "{backend}", Help: "Backends an operator has pinned, by pin (up, drain).", Kind: telemetry.Gauge,
-		Points: []telemetry.Point{{Attrs: attr("up"), Value: pinned[PinUp]}, {Attrs: attr("drain"), Value: pinned[PinDrain]}}})
+	add(telemetry.Metric{Name: "gslb.backends.pinned", Unit: "{backend}", Help: "Backends an operator has pinned, by pin (up, drain, down).", Kind: telemetry.Gauge,
+		Points: []telemetry.Point{{Attrs: attr("up"), Value: pinned[PinUp]}, {Attrs: attr("drain"), Value: pinned[PinDrain]}, {Attrs: attr("down"), Value: pinned[PinDown]}}})
+	add(telemetry.Metric{Name: "gslb.backends.reweighted", Unit: "{backend}", Help: "Backends whose weight an operator has overridden.", Kind: telemetry.Gauge,
+		Points: []telemetry.Point{{Value: reweighted}}})
 	add(telemetry.Metric{Name: "gslb.backends", Unit: "{backend}", Help: "Backends by health state (a backend in several domains counts once per domain).", Kind: telemetry.Gauge,
 		Points: []telemetry.Point{{Attrs: attr("up"), Value: up}, {Attrs: attr("down"), Value: down}}})
 	add(telemetry.Metric{Name: "gslb.domains", Unit: "{domain}", Help: "Domains by state: healthy (all backends up), degraded (some down), down (none up).", Kind: telemetry.Gauge,
