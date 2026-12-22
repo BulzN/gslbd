@@ -70,6 +70,9 @@ func run() error {
 	}
 	if *check {
 		printCheckMath(os.Stdout, cfg)
+		if err := printGeoIP(os.Stdout, cfg); err != nil {
+			return err
+		}
 		if err := printDNSSEC(os.Stdout, cfg); err != nil {
 			return err
 		}

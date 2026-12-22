@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -160,6 +162,27 @@ func cookieSecret(s string, dst *[16]byte) error {
 // backend are lost, each on its own. The next ones drop that assumption: the
 // same loss in bursts, which is how it really comes, and a backend that is
 // neither healthy nor dead.
+// printGeoIP loads the GeoIP database as a reload would, and prints how
+// many of its networks land in each region. A region with countries or
+// continents and no network is a warning: usually a code the database does
+// not use (UK for GB).
+func printGeoIP(w io.Writer, cfg *config.Config) error {
+	per, err := state.GeoIP(cfg)
+	if err != nil || per == nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(per)) {
+		r := cfg.Topology[name]
+		switch n := per[name]; {
+		case n > 0:
+			fmt.Fprintf(w, "geoip %s: %d networks in region %s\n", cfg.GeoIP.Database, n, name)
+		case len(r.Countries) > 0 || len(r.Continents) > 0:
+			fmt.Fprintf(w, "warning: geoip %s: no network of region %s matches countries %v continents %v\n", cfg.GeoIP.Database, name, r.Countries, r.Continents)
+		}
+	}
+	return nil
+}
+
 func printCheckMath(w io.Writer, cfg *config.Config) {
 	names := make([]string, 0, len(cfg.Checks))
 	for n := range cfg.Checks {

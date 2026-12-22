@@ -40,10 +40,22 @@ type Config struct {
 
 	// Topology maps client networks to regions. The client is the EDNS
 	// Client Subnet when the resolver sends one, else the resolver address.
-	// The longest matching prefix wins.
+	// The longest matching prefix wins, and only a client no prefix matches
+	// is looked up in the GeoIP database.
 	Topology map[string]Region `yaml:"topology"`
+	GeoIP    GeoIP             `yaml:"geoip"`
 
-	Prefixes map[netip.Prefix]string `yaml:"-"` // parsed from Topology
+	Prefixes   map[netip.Prefix]string `yaml:"-"` // parsed from Topology
+	Countries  map[string]string       `yaml:"-"` // country code -> region, from Topology
+	Continents map[string]string       `yaml:"-"` // continent code -> region, from Topology
+}
+
+// GeoIP is an MMDB database that maps client networks to the countries,
+// continents and regions of Topology: MaxMind GeoIP2/GeoLite2, IPinfo, or
+// one built from your own measurements whose records name a region. It is
+// read at start and on every reload (SIGHUP after updating the file).
+type GeoIP struct {
+	Database string `yaml:"database"`
 }
 
 // Listen holds the addresses the daemon binds to. Changes need a restart.
@@ -164,9 +176,13 @@ type Health struct {
 // Region is a set of client networks and, in order, the regions its clients
 // fall back to when it has nothing healthy (gdnsd's datacenter lists).
 type Region struct {
-	Networks []string `yaml:"networks"`
-	Fallback []string `yaml:"fallback"`
+	Networks   []string `yaml:"networks"`
+	Countries  []string `yaml:"countries"`  // ISO 3166-1 alpha-2, from geoip.database
+	Continents []string `yaml:"continents"` // AF, AN, AS, EU, NA, OC or SA, from geoip.database
+	Fallback   []string `yaml:"fallback"`
 }
+
+var continents = map[string]bool{"AF": true, "AN": true, "AS": true, "EU": true, "NA": true, "OC": true, "SA": true}
 
 // Zone is a zone this server is authoritative for.
 type Zone struct {
@@ -732,6 +748,7 @@ func (c *Config) validateDomain(d *Domain) error {
 
 func (c *Config) parseTopology() error {
 	c.Prefixes = map[netip.Prefix]string{}
+	c.Countries, c.Continents = map[string]string{}, map[string]string{}
 	if len(c.Topology) > 65535 {
 		return errors.New("topology: more than 65535 regions")
 	}
@@ -765,6 +782,29 @@ func (c *Config) parseTopology() error {
 			}
 			c.Prefixes[p] = region
 		}
+		for _, cc := range r.Countries {
+			cc = strings.ToUpper(cc)
+			if len(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z' {
+				return fmt.Errorf("topology %q: country %q: an ISO 3166-1 alpha-2 code, such as DE", region, cc)
+			}
+			if other, dup := c.Countries[cc]; dup {
+				return fmt.Errorf("topology: country %s is in both %q and %q", cc, other, region)
+			}
+			c.Countries[cc] = region
+		}
+		for _, cc := range r.Continents {
+			cc = strings.ToUpper(cc)
+			if !continents[cc] {
+				return fmt.Errorf("topology %q: continent %q: one of AF, AN, AS, EU, NA, OC, SA", region, cc)
+			}
+			if other, dup := c.Continents[cc]; dup {
+				return fmt.Errorf("topology: continent %s is in both %q and %q", cc, other, region)
+			}
+			c.Continents[cc] = region
+		}
+	}
+	if (len(c.Countries) > 0 || len(c.Continents) > 0) && c.GeoIP.Database == "" {
+		return errors.New("topology: countries and continents need geoip.database")
 	}
 	return nil
 }

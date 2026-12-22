@@ -40,6 +40,7 @@ The binary contains the Go standard library and the modules below. Their license
 | `github.com/cockroachdb/apd/v3` | Apache-2.0 |
 | `github.com/protocolbuffers/txtpbfmt` | Apache-2.0 |
 | `github.com/cilium/ebpf` | MIT |
+| `github.com/oschwald/maxminddb-golang/v2` | ISC |
 | `github.com/emicklei/proto` | MIT |
 | `github.com/goccy/go-yaml` | MIT |
 | `github.com/mitchellh/go-wordwrap` | MIT |
@@ -57,6 +58,8 @@ These are not part of the binary, and they carry their own terms.
 | Component | License | Used for |
 |---|---|---|
 | `github.com/tetratelabs/wazero` | Apache-2.0 | The deterministic simulation. |
+| `github.com/maxmind/mmdbwriter`, `go4.org/netipx` | Apache-2.0 or MIT, BSD-3-Clause | Writing GeoIP test databases. |
+| `fstrm_capture` (libfstrm), BIND `dnstap-read` | MIT, MPL-2.0 | Reading the dnstap stream in the end-to-end tests. |
 | `scapy` | GPL-2.0 | Packet tests. It runs as a separate program and is not linked. |
 | BIND `delv`, Unbound | MPL-2.0, BSD-3-Clause | Validating DNSSEC answers in the end-to-end tests. |
 | `clang`, `llvm`, `libbpf` | Apache-2.0 with exceptions, LGPL-2.1 or BSD-2-Clause | Rebuilding the XDP object. |

@@ -93,6 +93,10 @@ import (
 	zones: [#Zone, ...#Zone]
 	checks?: [string]: #Check
 	topology?: [string]: #Region
+	geoip?: {
+		// An MMDB file: MaxMind, IPinfo, or your own with a region field.
+		database?: string
+	}
 	domains?: [...#Domain]
 }
 
@@ -144,7 +148,9 @@ import (
 }
 
 #Region: {
-	networks: [...net.IPCIDR]
+	networks?: [...net.IPCIDR]
+	countries?: [...=~"^[A-Za-z]{2}$"]
+	continents?: [...=~"^(?i)(AF|AN|AS|EU|NA|OC|SA)$"]
 	fallback?: [...string]
 }
 

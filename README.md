@@ -251,6 +251,7 @@ It runs on Linux only. On macOS, `make e2e` runs it in Docker.
 | A dns check (SERVFAIL), a udp send/expect check (no answer) and a tcp banner check (`554` instead of `220`) each take their backend down and bring it back | `TestHealthCheckTypes` |
 | `fast_interval` confirms a failure in about one interval, against three without it | `TestHealthFastInterval` |
 | Geo steering with ECS scope, fallback regions, `up_threshold`, and affinity that moves only a failed backend's clients and moves them back | `TestSteering` |
+| Steering from a GeoIP database written by MaxMind's own writer: by country, by continent, by a region the record names, configured prefixes first, unknown networks to every backend, a database update on SIGHUP, and `-check` flagging a country code the database does not use | `TestSteeringGeoIP` |
 | SIGHUP applies atomically, never flaps health, keeps serving on a rejected config, and removes domains | `TestReload` |
 | SIGTERM exits promptly with idle TCP clients connected | `TestGracefulShutdown` |
 | Two SIGUSR2 upgrades in a row under load with **0 failed queries**. The admin listener moves too | `TestZeroLossUpgrade` |
@@ -981,7 +982,7 @@ that k8gb, ngrok and Route 53 offer.
 | Round robin (k8gb `roundRobin`) | equal `weight` |
 | Weighted (k8gb `weightRoundRobin`) | unequal `weight`. `weight: 0` drains a backend |
 | Failover (k8gb `failover`) | `priority`. The lowest priority with a healthy backend serves |
-| Geo / nearest region (k8gb `geoip`, ngrok pools, gdnsd geoip maps) | `region` on backends, `topology` networks per region, and an ordered `fallback` list. Clients outside the topology get every backend, as in k8gb. |
+| Geo / nearest region (k8gb `geoip`, ngrok pools, gdnsd geoip maps) | `region` on backends, `topology` networks, `countries` or `continents` per region (with `geoip.database`), and an ordered `fallback` list. Clients outside the topology get every backend, as in k8gb. |
 | Don't overload a mostly-dead site (gdnsd `up_thresh`) | `up_threshold` (default 0.5) |
 | Sticky clients (the consistent-hash idea from glb-director and katran) | `affinity: client`, using weighted rendezvous hashing of the client network |
 | Behaviour when everything is down | `on_all_down: fail_open` (default) or `servfail` |
@@ -1182,9 +1183,20 @@ exists.
 4. **AF_XDP data path and CBPF CPU steering**, measured on real NICs with
    dnsperf. Precomputed O(1) selection tables come with it (needed anyway
    for pools above ~16 backends with affinity).
-5. **Topology from data.** a MaxMind/IPinfo loader, and RTT measurements per
-   resolver network. This is ngrok's "shortest latency from the resolver to
-   the PoP", fed into the same `topology` table.
+5. **Topology from data.** The loader is done. `geoip.database` is an MMDB
+   file, and a region lists `countries` and `continents` next to its
+   `networks`. Configured prefixes are matched first, then the database.
+   MaxMind (GeoIP2, GeoLite2) and IPinfo record shapes are read, and so is
+   a `region` field naming a topology region, which is how measured data
+   comes in. The file is read into a merged range table at start and on
+   SIGHUP (45 ns per lookup over 64 Ki ranges, 0 allocations), and
+   `gslbd -check` prints how many networks land in each region.
+   RTT measurement itself is not built into gslbd. A prober that pings
+   resolvers from every PoP is its own distributed system. Most resolvers
+   drop ICMP, anycast resolvers answer from a different site than the one
+   that queried, and the useful data (RUM beacons, RIPE Atlas) comes from
+   outside the DNS path anyway. Write what you measure into an MMDB with
+   `region` records (`mmdbwriter`) and point `geoip.database` at it.
 6. **UI** with Arc (uiarc.dev) on top of `/api/v1/status` and the write API,
    embedded with `go:embed`. It comes last because operators use it during
    incidents, and an incident UI over an API that doesn't exist is decoration.
@@ -1215,6 +1227,7 @@ exists.
 | [internal/telemetry/](internal/telemetry/) | Exponential histograms, metric model, OTLP/JSON exporter, OTel log handler |
 | [internal/querylog/](internal/querylog/) | VSL-style live query log and its query language |
 | [internal/dnstap/](internal/dnstap/) | dnstap over Frame Streams, fed by the query log |
+| [internal/geoip/](internal/geoip/) | MMDB (MaxMind, IPinfo, your own) to a range table of regions |
 | [internal/rrl/](internal/rrl/) | Response Rate Limiting (GCRA, lock-free shared table) |
 | [internal/dnssec/](internal/dnssec/) | Zone signing, BIND key files, NSEC, CDS/CDNSKEY, CSYNC |
 | [internal/sim/](internal/sim/) | Deterministic simulation (wasip1 guest, wazero host) |

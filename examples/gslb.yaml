@@ -96,9 +96,14 @@ checks:
 # resolver sends it, else the resolver address. Longest prefix wins.
 # fallback is the ordered list of regions to use when a region has nothing
 # healthy enough (gdnsd datacenter lists), before falling back to everything.
+# countries (ISO 3166-1) and continents come from geoip.database, an MMDB
+# file (MaxMind, IPinfo, or your own whose records name a region), and are
+# used only for clients no networks entry matches. SIGHUP re-reads it.
 topology:
-  eu: {networks: [10.10.0.0/16], fallback: [us]}
-  us: {networks: [10.20.0.0/16], fallback: [eu]}
+  eu: {networks: [10.10.0.0/16], fallback: [us]}   # , countries: [DE, FR], continents: [EU]
+  us: {networks: [10.20.0.0/16], fallback: [eu]}   # , continents: [NA]
+# geoip:
+#   database: /var/lib/GeoIP/GeoLite2-Country.mmdb
 
 domains:
   # Geo steering with failover across regions: EU clients get EU backends,
