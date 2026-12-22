@@ -7,7 +7,14 @@ permissions:
   packages: write
 
 jobs:
+  # Nothing is published from a tree that does not pass every check.
+  ci:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   image:
+    needs: ci
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
@@ -85,12 +92,19 @@ jobs:
             grep -q 'GOAMD64=v1' buildinfo.txt
           fi
           tar -czf "gslbd_${VERSION}_linux_${ARCH}.tar.gz" gslbd LICENSE COPYRIGHT
-          sha256sum "gslbd_${VERSION}_linux_${ARCH}.tar.gz" > "gslbd_${VERSION}_linux_${ARCH}.sha256"
+          # SPDX bill of materials of this binary: every Go module in it, with
+          # its version. Syft is pinned by digest, the same one make sbom uses.
+          syft=$(sed -n 's/^SYFT_IMAGE *:= *//p' Makefile)
+          docker run --rm -v "$PWD":/work:ro "$syft" file:/work/gslbd -o spdx-json -q \
+            > "gslbd_${VERSION}_linux_${ARCH}.spdx.json"
+          sha256sum "gslbd_${VERSION}_linux_${ARCH}.tar.gz" "gslbd_${VERSION}_linux_${ARCH}.spdx.json" \
+            > "gslbd_${VERSION}_linux_${ARCH}.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gslbd-${{ matrix.arch }}
           path: |
             gslbd_${{ needs.image.outputs.version }}_linux_${{ matrix.arch }}.tar.gz
+            gslbd_${{ needs.image.outputs.version }}_linux_${{ matrix.arch }}.spdx.json
             gslbd_${{ needs.image.outputs.version }}_linux_${{ matrix.arch }}.sha256
 
   publish:
@@ -120,5 +134,7 @@ jobs:
           The amd64 binary is GOAMD64=v1. It runs on every x86-64 host. arm64 is the v8.0 baseline. There is no libc in the binary.
 
           Image ghcr.io/bulzn/gslbd:${VERSION}, digest ${DIGEST}. Pin that digest. ppc64le and riscv64 are not in the Red Hat base, so they are not in this release.
+
+          Each binary has an SPDX bill of materials next to it (.spdx.json), listing the Go modules linked into it. SHA256SUMS covers the tarballs and the bills of materials.
           EOF
-          gh release create "v${VERSION}" ./*.tar.gz SHA256SUMS --title "v${VERSION}" --notes-file notes.md
+          gh release create "v${VERSION}" ./*.tar.gz ./*.spdx.json SHA256SUMS --title "v${VERSION}" --notes-file notes.md

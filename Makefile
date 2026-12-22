@@ -2,7 +2,10 @@
 # targets run in Docker with the host module cache mounted.
 
 TEST_IMAGE ?= gslbd-test
-RUN_FLAGS  := --rm -v "$(CURDIR)":/src -v "$(shell go env GOMODCACHE)":/go/pkg/mod -w /src -e GOFLAGS=-mod=mod
+# safe.directory: in CI the checkout belongs to the runner user, not to root in
+# the container, and git then refuses to give go build the VCS revision.
+RUN_FLAGS  := --rm -v "$(CURDIR)":/src -v "$(shell go env GOMODCACHE)":/go/pkg/mod -w /src -e GOFLAGS=-mod=mod \
+	-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src
 DOCKER     := docker run $(RUN_FLAGS) $(TEST_IMAGE)
 PRIV       := docker run --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON --cap-add SYS_ADMIN $(RUN_FLAGS) $(TEST_IMAGE)
 
@@ -10,12 +13,26 @@ PRIV       := docker run --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON --c
 
 all: check
 
-test:
-	go test -race -count=1 ./...
+# The tools are pinned, so a new linter release cannot turn main red
+# overnight. Bump them on purpose.
+GOLANGCI_LINT_VERSION := v2.16.0
+GOVULNCHECK_VERSION   := v1.11.0
+GOLANGCI_LINT         := $(CURDIR)/.bin/$(GOLANGCI_LINT_VERSION)/golangci-lint
 
-lint:
-	golangci-lint run ./...
-	GOOS=linux golangci-lint run ./...
+# Unit tests. The e2e package is left to make e2e, whose image has the tools
+# the suite drives (delv, unbound, iproute2). On Linux, go test ./... would
+# run it a second time.
+test:
+	go test -race -count=1 $$(go list ./... | grep -v '/e2e$$')
+
+# Installed rather than go run, because GOOS=linux would cross-compile the
+# linter itself.
+$(GOLANGCI_LINT):
+	GOBIN=$(dir $@) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+
+lint: $(GOLANGCI_LINT)
+	$(GOLANGCI_LINT) run ./...
+	GOOS=linux $(GOLANGCI_LINT) run ./...
 
 fuzz:
 	go test ./internal/dnsserver -run '^$$' -fuzz FuzzHandle -fuzztime 60s
@@ -112,7 +129,7 @@ k8s-e2e:
 
 # Known vulnerabilities in the dependency graph and the standard library.
 vuln:
-	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 
 # Everything a change must pass before it counts as done.
 check: lint vuln test dst e2e chaos k8s-e2e

@@ -3,12 +3,26 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  # release.yml runs the same checks before it publishes anything.
+  workflow_call:
 permissions:
   contents: read
+
+# One job per make target, in parallel. Each job runs exactly what a
+# developer runs, so a red job is reproduced with the same command.
 jobs:
   check:
+    name: ${{ matrix.target }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # lint and vuln: static. test: unit, race detector. dst: deterministic
+        # simulation. e2e: the real binary. chaos: XDP, tunnels, packet loss
+        # (privileged container). k8s-e2e: kind with the restricted PSS.
+        target: [lint vuln, test, dst, e2e, chaos, k8s-e2e]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -16,15 +30,4 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: Lint
-        run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest run ./... && GOOS=linux go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest run ./...
-      - name: Vulnerabilities
-        run: make vuln
-      - name: Unit tests
-        run: make test
-      - name: Deterministic simulation
-        run: make dst
-      - name: End to end (real binary)
-        run: make e2e
-      - name: Privileged end to end (XDP, tunnels, packet loss)
-        run: make chaos
+      - run: make ${{ matrix.target }}
