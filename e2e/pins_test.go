@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,9 +19,24 @@ import (
 // and the body.
 func (d *daemon) pin(addr, state string) (int, string) {
 	d.t.Helper()
-	req, err := http.NewRequest(http.MethodPut, "http://"+d.Admin+"/api/v1/pins/"+addr+"?state="+state, nil)
+	return d.override(addr, "state="+state)
+}
+
+// override calls PUT /api/v1/pins/<addr>?<args> with the given header
+// name/value pairs ("Host" sets the request's Host) and returns the status
+// code and the body.
+func (d *daemon) override(addr, args string, header ...string) (int, string) {
+	d.t.Helper()
+	req, err := http.NewRequest(http.MethodPut, "http://"+d.Admin+"/api/v1/pins/"+addr+"?"+args, nil)
 	if err != nil {
 		d.t.Fatal(err)
+	}
+	for i := 0; i+1 < len(header); i += 2 {
+		if header[i] == "Host" {
+			req.Host = header[i+1]
+		} else {
+			req.Header.Set(header[i], header[i+1])
+		}
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -56,7 +72,7 @@ domains:
 	d.waitAnswers(5*time.Second, app, a.IP, b.IP)
 
 	// Drain takes effect on the next query, with no probe in between.
-	if code, body := d.pin(a.IP, "drain"); code != http.StatusOK || !strings.Contains(body, `"`+a.IP+`": "drain"`) {
+	if code, body := d.pin(a.IP, "drain"); code != http.StatusOK || !strings.Contains(body, `"`+a.IP+`": {`) || !strings.Contains(body, `"state": "drain"`) {
 		t.Fatalf("drain: %d %s", code, body)
 	}
 	if got := d.answerSet(100, app); len(got) != 1 || got[b.IP] != 100 {
@@ -148,4 +164,101 @@ domains:
 		t.Fatal("undrain failed")
 	}
 	a2.waitAnswers(5*time.Second, app, a.IP)
+}
+
+// TestBackendOverrides covers the rest of the write API through the real
+// binary: a weight override and its effect on the answer split, a down pin
+// that answers like a real outage (fail-open brings it back, unlike drain),
+// the guards against a browser being used to call the API (another site's
+// page, a rebound host name), and both surviving a restart in the new file
+// format.
+func TestBackendOverrides(t *testing.T) {
+	a, b := newBackend(t, "127.0.0.64"), newBackend(t, "127.0.0.65")
+	file := filepath.Join(t.TempDir(), "pins.json")
+	cfg := zone + fastCheck + fmt.Sprintf(`lifecycle: {pins_file: %q}
+domains:
+  - name: app.gslb.test
+    check: web
+    max_answers: 1
+    backends: [%s, %s]
+`, file, a.yaml(""), b.yaml(""))
+	d := startDaemon(t, cfg)
+	app := func() *dns.Msg { return q("app.gslb.test", dns.TypeA) }
+	d.waitAnswers(5*time.Second, app, a.IP, b.IP)
+
+	// a at 25% of its weight against b at 100%: a answers 1 query in 5.
+	if code, body := d.override(a.IP, "weight=25"); code != http.StatusOK || !strings.Contains(body, `"weight": 25`) {
+		t.Fatalf("weight: %d %s", code, body)
+	}
+	const n, p = 2000, 0.2
+	got := d.answerSet(n, app)
+	if mean, sigma := n*p, math.Sqrt(n*p*(1-p)); math.Abs(float64(got[a.IP])-mean) > 5*sigma {
+		t.Fatalf("a at weight 25%%: %d of %d answers, want %.0f +- %.0f", got[a.IP], n, mean, 5*sigma)
+	}
+	if v := d.metric("gslb_backends_reweighted"); v != 1 {
+		t.Fatalf("gslb_backends_reweighted = %v", v)
+	}
+
+	// Down takes a out at once, keeps its weight, and shows in the API.
+	if code, body := d.override(a.IP, "state=down"); code != http.StatusOK || !strings.Contains(body, `"state": "down"`) || !strings.Contains(body, `"weight": 25`) {
+		t.Fatalf("down: %d %s", code, body)
+	}
+	if got := d.answerSet(50, app); got[a.IP] != 0 {
+		t.Fatalf("pinned down, a answered: %v", got)
+	}
+	if v := d.metric(`gslb_backends_pinned{state="down"}`); v != 1 {
+		t.Fatalf("gslb_backends_pinned down = %v", v)
+	}
+	// b fails for real: everything is down, the domain fails open, and a
+	// comes back as it would after a real outage of both.
+	b.kill()
+	d.waitUp(5*time.Second, false, b.IP)
+	if got := d.answerSet(200, app); got[a.IP] == 0 || got[b.IP] == 0 {
+		t.Fatalf("failing open, answers = %v: want both", got)
+	}
+
+	// Refused, and nothing changes: a foreign Host name from loopback (DNS
+	// rebinding), a request a browser marks cross-site, and bad arguments.
+	for _, c := range []struct {
+		args   string
+		header []string
+		want   int
+	}{
+		{"state=auto", []string{"Host", "gslb.attacker.example"}, http.StatusForbidden},
+		{"state=auto", []string{"Sec-Fetch-Site", "cross-site"}, http.StatusForbidden},
+		{"state=auto", []string{"Origin", "http://attacker.example"}, http.StatusForbidden},
+		{"weight=1001", nil, http.StatusBadRequest},
+		{"weight=-1", nil, http.StatusBadRequest},
+		{"", nil, http.StatusBadRequest},
+	} {
+		if code, body := d.override(a.IP, c.args, c.header...); code != c.want {
+			t.Errorf("%q %v: %d %s, want %d", c.args, c.header, code, body, c.want)
+		}
+	}
+	// The same request with a Host naming the server by address goes through.
+	if code, body := d.override(a.IP, "state=down", "Host", d.Admin); code != http.StatusOK {
+		t.Fatalf("Host %s: %d %s", d.Admin, code, body)
+	}
+
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk map[string]struct {
+		State  string `json:"state"`
+		Weight int    `json:"weight"`
+	}
+	if err := json.Unmarshal(raw, &onDisk); err != nil || len(onDisk) != 1 || onDisk[a.IP].State != "down" || onDisk[a.IP].Weight != 25 {
+		t.Fatalf("pins file = %s (%v)", raw, err)
+	}
+
+	d.stop(5 * time.Second)
+	d2 := startDaemon(t, cfg)
+	for _, dom := range d2.status().Domains {
+		for _, be := range dom.Backends {
+			if be.Addr == a.IP && (be.Pin != "down" || be.WeightPercent != 25) {
+				t.Fatalf("after restart, a = pin %q weight %d%%", be.Pin, be.WeightPercent)
+			}
+		}
+	}
 }
