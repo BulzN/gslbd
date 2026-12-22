@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BulzN/gslbd/internal/health"
@@ -52,10 +53,23 @@ func (d *daemon) vote(client *http.Client) {
 	if snap == nil {
 		return
 	}
+	// All peers at once: a round takes as long as the slowest peer (at most
+	// the client's timeout), not the sum over the peers.
+	type read struct {
+		votes map[string]bool
+		err   error
+	}
+	reads := make([]read, len(peers))
+	var wg sync.WaitGroup
+	for i, base := range peers {
+		wg.Go(func() {
+			reads[i].votes, reads[i].err = fetchVotes(client, base)
+		})
+	}
+	wg.Wait()
 	views := make([]map[string]bool, 0, len(peers))
-	for _, base := range peers {
-		m, err := fetchVotes(client, base)
-		if err != nil {
+	for i, base := range peers {
+		if err := reads[i].err; err != nil {
 			d.peerReads[1].Add(1)
 			// Logged when a peer starts failing, not on every read.
 			if !d.peerDown[base] {
@@ -69,7 +83,7 @@ func (d *daemon) vote(client *http.Client) {
 			d.log.Info("quorum: peer answers again", "peer", base)
 			delete(d.peerDown, base)
 		}
-		views = append(views, m)
+		views = append(views, reads[i].votes)
 	}
 	seen := map[*health.Status]struct{}{}
 	for _, dom := range snap.Domains {
@@ -85,9 +99,15 @@ func (d *daemon) vote(client *http.Client) {
 				seen[b.Health] = struct{}{}
 				info := b.Health.Info()
 				localUp := info.Checked && info.Up
-				down := 0
+				down, key := 0, b.VoteKey()
 				for _, v := range views {
-					if up, ok := v[b.Addr.String()]; ok && !up {
+					up, ok := v[key]
+					// A 0.1 peer keys by IP. A missing probe key is then
+					// looked up as the address, which is what that peer sent.
+					if !ok {
+						up, ok = v[b.Addr.String()]
+					}
+					if ok && !up {
 						down++
 					}
 				}
@@ -102,9 +122,9 @@ func (d *daemon) vote(client *http.Client) {
 // an address; the status a 0.1 peer answers with is about 460.
 const maxVotes = 32 << 20
 
-// fetchVotes returns a peer's local probe verdicts, address -> up, from
-// GET /api/v1/votes, or from GET /api/v1/status on a peer that predates it.
-// A missing address is an abstention, not a down vote.
+// fetchVotes returns a peer's local probe verdicts from GET /api/v1/votes
+// (probe address:port -> up), or from GET /api/v1/status on a peer that
+// predates it (address -> up). A missing key is an abstention, not a down vote.
 func fetchVotes(client *http.Client, base string) (map[string]bool, error) {
 	base = strings.TrimRight(base, "/")
 	var votes map[string]bool
@@ -128,6 +148,7 @@ func fetchVotes(client *http.Client, base string) (map[string]bool, error) {
 	for _, d := range doc.Domains {
 		for _, b := range d.Backends {
 			if b.Checked {
+				// 0.1 status names the answer address, not the probe port.
 				votes[b.Addr] = b.LocalUp
 			}
 		}
