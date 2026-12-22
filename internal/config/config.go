@@ -33,6 +33,7 @@ type Config struct {
 	Domains []Domain         `yaml:"domains"`
 
 	Telemetry Telemetry `yaml:"telemetry"`
+	Dnstap    Dnstap    `yaml:"dnstap"`
 	RateLimit RateLimit `yaml:"rate_limit"`
 	Lifecycle Lifecycle `yaml:"lifecycle"`
 	XDP       XDP       `yaml:"xdp"`
@@ -73,6 +74,17 @@ type DNS struct {
 type Telemetry struct {
 	OTLPEndpoint   string   `yaml:"otlp_endpoint"` // e.g. http://localhost:4318; empty disables push
 	ExportInterval Duration `yaml:"export_interval"`
+}
+
+// Dnstap sends every answered query, both messages as on the wire, to a
+// dnstap collector over Frame Streams. Changes need a restart.
+type Dnstap struct {
+	// Address is the collector: an absolute path for a unix socket, else
+	// host:port over TCP. Empty: off.
+	Address string `yaml:"address"`
+	// Identity is the dnstap identity field. Empty: not sent (RFC 5001 3.1's
+	// advice for NSID, not to leak host names, applies here as well).
+	Identity string `yaml:"identity"`
 }
 
 // RateLimit is DNS Response Rate Limiting (BIND's RRL, SSAC SAC065):
@@ -489,6 +501,11 @@ func (c *Config) validate() error {
 	}
 	if e := c.Telemetry.OTLPEndpoint; e != "" && !strings.HasPrefix(e, "http://") && !strings.HasPrefix(e, "https://") {
 		fail("telemetry.otlp_endpoint %q: must be an http(s) URL", e)
+	}
+	if a := c.Dnstap.Address; a != "" && !strings.HasPrefix(a, "/") {
+		if _, _, err := net.SplitHostPort(a); err != nil {
+			fail("dnstap.address %q: an absolute unix socket path or host:port", a)
+		}
 	}
 	if c.Telemetry.ExportInterval.D() < time.Second {
 		fail("telemetry.export_interval: must be >= 1s")

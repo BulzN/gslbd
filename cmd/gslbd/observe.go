@@ -57,6 +57,16 @@ func resource() []telemetry.Attr {
 	}
 }
 
+// serviceVersion returns the service.version of a resource.
+func serviceVersion(res []telemetry.Attr) string {
+	for _, a := range res {
+		if a.Key == "service.version" {
+			return a.Value
+		}
+	}
+	return "devel"
+}
+
 // dnsSelfCheck returns the liveness check: an SOA query for the first zone
 // to every bound DNS address, answered within the deadline. It exercises
 // the real sockets and readers, so a wedged data path fails /healthz.

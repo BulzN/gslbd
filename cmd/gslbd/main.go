@@ -26,6 +26,7 @@ import (
 	"github.com/BulzN/gslbd/internal/admin"
 	"github.com/BulzN/gslbd/internal/config"
 	"github.com/BulzN/gslbd/internal/dnsserver"
+	"github.com/BulzN/gslbd/internal/dnstap"
 	"github.com/BulzN/gslbd/internal/health"
 	"github.com/BulzN/gslbd/internal/rrl"
 	"github.com/BulzN/gslbd/internal/state"
@@ -145,6 +146,15 @@ func run() error {
 		log.Warn("dns.cookie_secret not set: using a random one, so server cookies do not survive a restart or move between anycast instances (RFC 9018 4.4)")
 	}
 	dns := dnsserver.New(&d.snap, opts, log)
+	if a := cfg.Dnstap.Address; a != "" {
+		tap := dnstap.New(a, cfg.Dnstap.Identity, "gslbd "+serviceVersion(res), log)
+		// Deferred before dns.Close, so it runs after it: the hub hands its
+		// last batches to the tap before the tap sends STOP.
+		defer tap.Close()
+		dns.QueryLog().SetTap(tap)
+		reg.Register(tap.Collect)
+		log.Info("dnstap export", "address", a)
+	}
 	if err := dns.Start(cfg.Listen.DNS, inheritedDNS); err != nil {
 		return err
 	}

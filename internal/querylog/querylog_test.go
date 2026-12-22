@@ -35,6 +35,34 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
+// Raw messages ride after the name, and a record without them decodes with
+// none, so two records in one batch never bleed into each other.
+func TestRoundTripRaw(t *testing.T) {
+	a, b := sample(), sample()
+	a.Query, a.Response, a.ClientPort = []byte("query bytes"), []byte("a longer response"), 53124
+	buf := Append(nil, &a)
+	buf = Append(buf, &b)
+	big := sample()
+	big.Query, big.Response = make([]byte, MaxMessage+1), []byte("r")
+	buf = Append(buf, &big)
+	var out Record
+	n := decode(buf, &out)
+	if n != Size(&a) || string(out.Query) != "query bytes" || string(out.Response) != "a longer response" || out.ClientPort != 53124 || out.Qname() != "api.gslb.test." {
+		t.Fatalf("raw record: n=%d %q %q %s", n, out.Query, out.Response, out.Qname())
+	}
+	buf = buf[n:]
+	n = decode(buf, &out)
+	if out.Query != nil || out.Response != nil || out.Qname() != "api.gslb.test." {
+		t.Fatalf("plain record after a raw one: %q %q", out.Query, out.Response)
+	}
+	if decode(buf[n:], &out); out.Query != nil || out.Qname() != "api.gslb.test." {
+		t.Fatal("an oversized message was kept, or broke the record")
+	}
+	if MaxRawRecord > BatchCap {
+		t.Fatal("the largest raw record does not fit an empty batch")
+	}
+}
+
 func TestQueries(t *testing.T) {
 	r := sample()
 	for _, tc := range []struct {

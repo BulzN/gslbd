@@ -376,6 +376,7 @@ func remoteAddr(conn net.Conn) netip.Addr {
 func (s *Server) Answer(dst, req []byte, src netip.Addr, tcp bool) []byte {
 	w := s.workers.Get().(*worker) // pool only holds *worker
 	defer s.workers.Put(w)
+	w.port = 0
 	out := w.handleInto(dst, req, src, tcp)
 	w.flushLog() // one message is a batch: hand over log records, read a fresh clock next time
 	return out
@@ -383,6 +384,10 @@ func (s *Server) Answer(dst, req []byte, src netip.Addr, tcp bool) []byte {
 
 func (s *Server) serveConn(conn net.Conn, src netip.Addr) {
 	w := s.workers.Get().(*worker) // pool only holds *worker
+	w.port = 0
+	if a, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		w.port = uint16(a.Port) //nolint:gosec // a TCP port
+	}
 	defer func() {
 		s.workers.Put(w)
 		s.mu.Lock()
