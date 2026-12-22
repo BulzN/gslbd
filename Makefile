@@ -46,10 +46,12 @@ bench:
 # Deterministic simulation (internal/sim): the real health checker, DNS
 # answer path, RRL and DNSSEC signer in wasip1 under wazero, the seed the
 # only source of time and randomness. A failing seed is shrunk and printed
-# with its replay command.
+# with its replay command. The run is CPU bound: 256 seeds took 5.5 to over
+# 10 minutes on the same 4-CPU CI runner type, so go test's default
+# 10-minute timeout is not a budget.
 SEEDS ?= 256
 dst:
-	go test ./internal/sim -count=1 -v -run 'TestDST|TestFailureDetectorQoS' -dst.seeds=$(SEEDS)
+	go test ./internal/sim -count=1 -timeout 30m -v -run 'TestDST|TestFailureDetectorQoS' -dst.seeds=$(SEEDS)
 
 # The rendezvous hashing vectors on six architectures (qemu in Docker):
 # the same bits on arm64, amd64, s390x, ppc64le, riscv64 and 386.
