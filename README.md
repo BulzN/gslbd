@@ -58,7 +58,8 @@ What is missing is missing on purpose, or it is still on the roadmap.
   can be switched back to instantly over the admin API (Vinyl's
   `vcl.load` / `vcl.use`)
 - A live query log in the style of Vinyl's VSL, with a VSL-like query
-  language. It records nothing unless someone is reading
+  language. It records nothing unless someone is reading. The same records
+  can go to a dnstap collector
 - Response Rate Limiting (BIND's RRL, ICANN SSAC SAC065) using the GCRA
   algorithm, one shared table updated with compare-and-swap, exact per-key
   rates, 12 ns per decision (48 ns with every core on one key). Truncated
@@ -261,6 +262,7 @@ It runs on Linux only. On macOS, `make e2e` runs it in Docker.
 | gslbd runs from a CUE file whose comprehension generates the domains. A schema violation on reload is rejected with its file position while the old config keeps serving | `TestCUEConfig` |
 | Retained generations, a wrong deploy rolled back in 0.3 ms with no file change. Unknown generation → 404 | `TestConfigGenerations` |
 | The query log streams exactly what its filter selects. A bad filter gets its column. A reader that never reads costs queries nothing and doesn't delay shutdown | `TestQueryLog` |
+| dnstap through libfstrm's `fstrm_capture` and BIND's `dnstap-read`: both messages decode, with client port and transport, identity and version, and gslbd reconnects to a collector that went away | `TestDnstap` |
 | RFC 8906 §8 probes plus cookies, EDE, NSID, keepalive, QDCOUNT 0/2, RFC 3597 and ECS scope rules, over UDP and TCP | `TestRFCCompliance` |
 | RFC 9715 UDP size and RFC 2182/10001/KINDNS name-server warnings in `-check`. Configuration changes refused from non-loopback clients | `TestDeploymentGuidance` |
 | RRL, a burst from one network gets exactly rate + 1 answers (21 at 20/s), the rest slipped or dropped. Another network, TCP and valid-cookie clients are unaffected | `TestRateLimit` |
@@ -623,6 +625,17 @@ crash risk for no new capability. What VCL gets right, gslbd now does.
   stall the hub with a pathological pattern. For example.
   `rcode == SERVFAIL and client in 192.0.2.0/24`, or
   `qname ~ "^api\." and transport eq tcp`.
+
+**dnstap.** `dnstap: {address: /run/dnstap.sock}` (or `host:port` for TCP)
+sends every answered query to a dnstap collector as an `AUTH_QUERY` and an
+`AUTH_RESPONSE` message, with both DNS messages as they were on the wire,
+the client address and port, and the transport, over bidirectional Frame
+Streams. It rides on the same batches as the query log, so the query path
+still never waits: a collector that is absent or slow loses messages,
+counted in `gslb_dnstap_frames_total{result="dropped"}`, and gslbd
+reconnects by itself (backoff 1 s to 30 s). `identity` is not sent unless
+set. The response address is left out, because the workers do not know
+which local address a query came in on. Changes need a restart.
 
 **Not applicable.** grace and saint mode, which are content-cache concepts.
 
@@ -1180,7 +1193,8 @@ exists.
    physical NIC is the SSH uplink cannot be the measurement machine. A
    second host, or a second NIC, is still required.
 8. Smaller items.
-   - a dnstap exporter for the query log
+   - a dnstap exporter for the query log. Done, see dnstap under the query
+     log.
    - more check types from Seesaw's `healthcheck` package. Done: `udp`
      (send a datagram, want one back), `dns` (a question whose answer must
      hold a record of that name and type) and `send`/`expect_body` on `tcp`
@@ -1200,6 +1214,7 @@ exists.
 | [internal/admin/](internal/admin/) | Admin HTTP, liveness, readiness, Prometheus, status API, pprof |
 | [internal/telemetry/](internal/telemetry/) | Exponential histograms, metric model, OTLP/JSON exporter, OTel log handler |
 | [internal/querylog/](internal/querylog/) | VSL-style live query log and its query language |
+| [internal/dnstap/](internal/dnstap/) | dnstap over Frame Streams, fed by the query log |
 | [internal/rrl/](internal/rrl/) | Response Rate Limiting (GCRA, lock-free shared table) |
 | [internal/dnssec/](internal/dnssec/) | Zone signing, BIND key files, NSEC, CDS/CDNSKEY, CSYNC |
 | [internal/sim/](internal/sim/) | Deterministic simulation (wasip1 guest, wazero host) |

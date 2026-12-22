@@ -23,6 +23,7 @@ func (s *Server) serveUDP(c *net.UDPConn, w *worker, _ bool) {
 			}
 			continue
 		}
+		w.port = from.Port()
 		resp := w.handle(w.in[:n], from.Addr(), false)
 		w.flushLog()
 		if resp != nil {

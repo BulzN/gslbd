@@ -37,11 +37,31 @@ type Record struct {
 	ECS       netip.Prefix // invalid when the query had none
 	Answer    netip.Addr   // first answered address, invalid if none
 	QnameWire []byte       // lower-case wire format, root included
+	// Query and Response are the messages as they were on the wire, and
+	// ClientPort the client's port. They are kept only while a Tap is set
+	// (see Hub.Raw), and are nil and 0 otherwise.
+	Query, Response []byte
+	ClientPort      uint16
 }
 
 // Layout: len u16 | time i64 | flags u8 | rcode u8 | qtype u16 | answers u8 |
-// ecsBits u8 | client [16] | ecs [16] | answer [16] | nameLen u8 | name.
+// ecsBits u8 | client [16] | ecs [16] | answer [16] | nameLen u8 | name,
+// then with raw messages: queryLen u16 | query | responseLen u16 | response |
+// clientPort u16.
 const headerLen = 2 + 8 + 1 + 1 + 2 + 1 + 1 + 16 + 16 + 16 + 1
+
+// MaxMessage is the largest raw message a record keeps. A record whose
+// messages are larger is logged without them.
+const MaxMessage = 4096
+
+// Size is the encoded length of r.
+func Size(r *Record) int {
+	n := headerLen + len(r.QnameWire)
+	if r.Query != nil {
+		n += 6 + len(r.Query) + len(r.Response)
+	}
+	return n
+}
 
 // Record flags, one byte.
 const (
@@ -57,8 +77,10 @@ const (
 
 // Append encodes r onto dst without allocating (dst has capacity).
 func Append(dst []byte, r *Record) []byte {
-	n := headerLen + len(r.QnameWire)
-	dst = binary.BigEndian.AppendUint16(dst, uint16(n)) //nolint:gosec // < 64 KiB
+	if len(r.Query) > MaxMessage || len(r.Response) > MaxMessage {
+		r.Query, r.Response = nil, nil
+	}
+	dst = binary.BigEndian.AppendUint16(dst, uint16(Size(r))) //nolint:gosec // < 64 KiB
 	dst = binary.BigEndian.AppendUint64(dst, uint64(r.Time))
 	var f byte
 	set := func(cond bool, bit byte) {
@@ -86,7 +108,15 @@ func Append(dst []byte, r *Record) []byte {
 	dst = append(dst, e[:]...)
 	dst = append(dst, a[:]...)
 	dst = append(dst, byte(len(r.QnameWire))) //nolint:gosec // <= 255
-	return append(dst, r.QnameWire...)
+	dst = append(dst, r.QnameWire...)
+	if r.Query != nil {
+		dst = binary.BigEndian.AppendUint16(dst, uint16(len(r.Query))) //nolint:gosec // <= MaxMessage
+		dst = append(dst, r.Query...)
+		dst = binary.BigEndian.AppendUint16(dst, uint16(len(r.Response))) //nolint:gosec // <= MaxMessage
+		dst = append(dst, r.Response...)
+		dst = binary.BigEndian.AppendUint16(dst, r.ClientPort)
+	}
+	return dst
 }
 
 // decode reads the record at the start of b and returns its length.
@@ -122,7 +152,20 @@ func decode(b []byte, r *Record) int {
 	if f&flagAnswer != 0 {
 		r.Answer = addr(b[48:64], f&flagAnswer4 != 0)
 	}
-	r.QnameWire = b[65:n]
+	end := min(headerLen+int(b[64]), n)
+	r.QnameWire = b[65:end]
+	r.Query, r.Response, r.ClientPort = nil, nil, 0
+	if raw := b[end:n]; len(raw) >= 2 {
+		ql := int(binary.BigEndian.Uint16(raw))
+		if 2+ql+2 <= len(raw) {
+			r.Query = raw[2 : 2+ql]
+			raw = raw[2+ql:]
+			if rl := int(binary.BigEndian.Uint16(raw)); 2+rl+2 <= len(raw) {
+				r.Response = raw[2 : 2+rl]
+				r.ClientPort = binary.BigEndian.Uint16(raw[2+rl:])
+			}
+		}
+	}
 	return n
 }
 
@@ -187,9 +230,11 @@ func transportName(tcp bool) string {
 	return "udp"
 }
 
-// Hub collects record batches from workers and fans them out to readers.
+// Hub collects record batches from workers and fans them out to readers,
+// and to a Tap when one is set.
 type Hub struct {
 	active  atomic.Bool
+	tap     Tap
 	ch      chan *[]byte
 	pool    sync.Pool
 	mu      sync.Mutex
@@ -208,11 +253,16 @@ type Sub struct {
 // Lines delivers matching records as NDJSON lines.
 func (s *Sub) Lines() <-chan []byte { return s.out }
 
-// MaxRecord is the largest encoded record (a 255-byte name).
-const MaxRecord = headerLen + 255
+// MaxRecord is the largest encoded record without raw messages (a 255-byte
+// name), and MaxRawRecord the largest with them.
+const (
+	MaxRecord    = headerLen + 255
+	MaxRawRecord = MaxRecord + 6 + 2*MaxMessage
+)
 
 // BatchCap is the buffer size handed to workers: a full UDP batch of
-// records with maximum-length names fits.
+// records with maximum-length names fits, and so does the largest record
+// with raw messages.
 const BatchCap = 64 * MaxRecord
 
 // NewHub starts a hub.
@@ -223,8 +273,28 @@ func NewHub() *Hub {
 	return h
 }
 
+// Tap receives every record, with raw messages, on the hub's goroutine. It
+// must not block: Add encodes, Flush hands what a batch produced to its own
+// writer.
+type Tap interface {
+	Add(r *Record)
+	Flush()
+}
+
+// SetTap sets the tap. Call it before the first query is logged.
+func (h *Hub) SetTap(t Tap) {
+	h.mu.Lock()
+	h.tap = t
+	h.active.Store(true)
+	h.mu.Unlock()
+}
+
 // Active reports whether anyone is reading. Workers record only then.
 func (h *Hub) Active() bool { return h.active.Load() }
+
+// Raw reports whether records must carry the raw messages, which is when a
+// tap is set. It does not change after the server starts.
+func (h *Hub) Raw() bool { return h.tap != nil }
 
 // Buffer returns an empty batch buffer.
 func (h *Hub) Buffer() *[]byte {
@@ -257,7 +327,7 @@ func (h *Hub) Subscribe(q *Query, buffer int) *Sub {
 func (h *Hub) Unsubscribe(s *Sub) {
 	h.mu.Lock()
 	delete(h.subs, s)
-	h.active.Store(len(h.subs) > 0)
+	h.active.Store(len(h.subs) > 0 || h.tap != nil)
 	h.mu.Unlock()
 }
 
@@ -278,6 +348,9 @@ func (h *Hub) run() {
 				break
 			}
 			buf = buf[n:]
+			if h.tap != nil {
+				h.tap.Add(&r)
+			}
 			for s := range h.subs {
 				if !s.q.Match(&r) {
 					continue
@@ -288,6 +361,9 @@ func (h *Hub) run() {
 					h.dropped[1].Add(1) // a slow reader loses lines, nobody waits
 				}
 			}
+		}
+		if h.tap != nil {
+			h.tap.Flush()
 		}
 		h.mu.Unlock()
 		h.pool.Put(b)

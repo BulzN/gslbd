@@ -60,6 +60,11 @@ import (
 		otlp_endpoint?:   "" | =~"^https?://"
 		export_interval?: #Duration
 	}
+	dnstap?: {
+		// A unix socket path, or host:port over TCP.
+		address?:  string
+		identity?: string & strings.MaxRunes(255)
+	}
 	rate_limit?: {
 		responses_per_second?: number & >=0
 		window?:               #Duration

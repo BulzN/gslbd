@@ -127,6 +127,8 @@ type worker struct {
 	// only while someone is reading; flushLog hands it over once per batch.
 	src   netip.Addr
 	first netip.Addr // first answered address
+	req   []byte     // the query, for a dnstap exporter
+	port  uint16     // the client's port, for a dnstap exporter; set by the caller
 	qbuf  *[]byte
 	now   int64 // clock read once per batch, on the first logged record
 }
@@ -146,10 +148,6 @@ func (w *worker) logQuery(q *query, rcode int, tc, tcp bool) {
 	if w.qbuf == nil {
 		w.qbuf = w.srv.qlog.Buffer()
 	}
-	if len(*w.qbuf)+querylog.MaxRecord > cap(*w.qbuf) {
-		w.flushLog()
-		w.qbuf = w.srv.qlog.Buffer()
-	}
 	if w.now == 0 {
 		w.now = time.Now().UnixNano()
 	}
@@ -159,6 +157,13 @@ func (w *worker) logQuery(q *query, rcode int, tc, tcp bool) {
 	}
 	if q.ecsAddr.IsValid() {
 		r.ECS = netip.PrefixFrom(q.ecsAddr, int(q.ecs[2]))
+	}
+	if w.srv.qlog.Raw() {
+		r.Query, r.Response, r.ClientPort = w.req, w.out, w.port
+	}
+	if len(*w.qbuf)+querylog.Size(&r) > cap(*w.qbuf) {
+		w.flushLog()
+		w.qbuf = w.srv.qlog.Buffer()
 	}
 	*w.qbuf = querylog.Append(*w.qbuf, &r)
 }
@@ -177,7 +182,7 @@ func (w *worker) handle(req []byte, src netip.Addr, tcp bool) []byte {
 // so a caller can keep several responses for one batched send.
 func (w *worker) handleInto(dst, req []byte, src netip.Addr, tcp bool) []byte {
 	w.out = dst[:0]
-	w.src, w.first = src, netip.Addr{}
+	w.src, w.first, w.req = src, netip.Addr{}, req
 	// Too short to carry an ID, or a response: never answer. Answering
 	// responses enables reflection loops between servers.
 	if len(req) < headerLen {

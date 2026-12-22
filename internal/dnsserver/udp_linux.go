@@ -135,6 +135,7 @@ func (s *Server) serveUDP(c *net.UDPConn, w *worker, pktinfo bool) {
 				}
 			}
 			req := b.reqs[i][:b.in[i].len]
+			w.port = sockaddrPort(&b.names[i])
 			resp := w.handleInto(b.resps[m][:0], req, sockaddrAddr(&b.names[i]), false)
 			if resp == nil {
 				continue
@@ -248,6 +249,13 @@ func mmsg(trap uintptr, fd uintptr, msgs []mmsghdr) (int, error) {
 }
 
 // sockaddrAddr returns the address in a sockaddr filled in by the kernel.
+// sockaddrPort returns the port of an AF_INET or AF_INET6 sockaddr, which
+// both keep it in network byte order at the same offset.
+func sockaddrPort(sa *unix.RawSockaddrInet6) uint16 {
+	p := (*[2]byte)(unsafe.Pointer(&sa.Port))
+	return uint16(p[0])<<8 | uint16(p[1])
+}
+
 func sockaddrAddr(sa *unix.RawSockaddrInet6) netip.Addr {
 	switch sa.Family {
 	case unix.AF_INET:

@@ -44,6 +44,10 @@ lifecycle:
   watch_interval: 0s        # Kubernetes: 10s, to pick up ConfigMap updates
   # pins_file: /var/lib/gslbd/pins.json   # keep operator pins across restarts
 
+# dnstap:                   # every answered query to a dnstap collector
+#   address: /run/dnstap.sock  # unix socket, or host:port over TCP
+#   identity: ns1            # not sent unless set
+
 health:
   # Size with Little's law: worst-case probes in flight = sum over targets of
   # timeout/interval. `gslbd -check` prints it and warns when this is lower.
