@@ -291,15 +291,20 @@ func TestChaosFreezeThaw(t *testing.T) {
 	}()
 	time.Sleep(200 * time.Millisecond)
 	_ = d.cmd.Process.Signal(syscall.SIGSTOP)
+	stopped := time.Now()
 	time.Sleep(2500 * time.Millisecond)
 	_ = d.cmd.Process.Signal(syscall.SIGCONT)
 	resumed := time.Now()
 	close(stop)
 	wg.Wait()
 
-	// The host may not schedule the stopped process within a second. Wait
-	// until it answers, then the queries that follow must succeed. Those
-	// are the ones that did not sit in the socket through the freeze.
+	// Every query sent during the freeze came from one source port, so
+	// SO_REUSEPORT put them all in one socket, and its buffer filled. Until
+	// that socket's worker starts reading, the kernel drops any fresh query
+	// that hashes to it. On the CI runner that window was the first 2 ms
+	// after SIGCONT, and 16 of 40 runs lost a query sent in it. So wait
+	// until gslbd answers and the stale counter stops moving. After that,
+	// every fresh query must be answered.
 	c := &dns.Client{Net: "udp", Timeout: time.Second}
 	var first *dns.Msg
 	var err error
@@ -313,18 +318,27 @@ func TestChaosFreezeThaw(t *testing.T) {
 		t.Fatalf("after thaw: %v %v", err, first)
 	}
 	ready := time.Since(resumed)
+	staleSeries := `gslb_dns_dropped_total{reason="stale"}`
+	for prev := -1.0; time.Since(resumed) < 15*time.Second; time.Sleep(20 * time.Millisecond) {
+		v := d.metric(staleSeries)
+		if v > 0 && v == prev {
+			break
+		}
+		prev = v
+	}
+	drained := time.Since(resumed)
 	var worst time.Duration
-	for range 49 {
+	for i := range 49 {
 		r, rtt, err := c.Exchange(q("app.gslb.test", dns.TypeA), d.DNS)
 		if err != nil || len(r.Answer) != 1 {
-			t.Fatalf("after thaw: %v %v", err, r)
+			t.Fatalf("after thaw, fresh query %d of 49, backlog drained %v after SIGCONT: %v %v", i+1, drained, err, r)
 		}
 		worst = max(worst, rtt)
 	}
-	t.Logf("thawed: 50 fresh queries, worst %v, first answer %v after SIGCONT", worst, ready)
+	t.Logf("thawed: first answer %v and backlog drained %v after SIGCONT; then 49 fresh queries, worst %v", ready, drained, worst)
 	time.Sleep(time.Second)
 	if strings.Contains(d.logs.String(), `"up":false`) {
-		t.Fatal("a backend was marked down because the prober was frozen")
+		t.Fatalf("a backend was marked down because the prober was frozen (SIGSTOP at %d, SIGCONT at %d, Unix ns)", stopped.UnixNano(), resumed.UnixNano())
 	}
 	d.waitUp(time.Second, true, ips...)
 	if v := d.metric(`gslb_dns_dropped_total{reason="stale"}`); v == 0 {
