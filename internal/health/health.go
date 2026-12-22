@@ -356,9 +356,17 @@ func (c *Checker) probeOnce(ctx context.Context, timeout time.Duration, check ch
 		return 0, ctx.Err()
 	}
 	defer func() { <-c.sem }()
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	// The deadline is computed from the same clock reading that the run time
+	// is measured from. A process frozen after the deadline was armed but
+	// before the start was read would otherwise wake with the deadline long
+	// past and a run time of microseconds, and classifyStall would blame
+	// the backend. TestChaosFreezeThaw caught it: a probe started as SIGSTOP
+	// arrived failed with "context deadline exceeded" after 112 µs, and with
+	// fall 1 the healthy backend went down (3 of 31 runs in a 4-CPU
+	// container, 1 of 120 on the CI runner).
 	start := time.Now()
+	ctx, cancel := context.WithDeadline(ctx, start.Add(timeout))
+	defer cancel()
 	err := check(ctx)
 	return time.Since(start), err
 }
