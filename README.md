@@ -1,13 +1,146 @@
 # gslbd
 
-gslbd is an authoritative DNS server. It answers a name with the addresses
-that are still up, and it can prefer a site closer to the client. A query
-does no heap allocation. That is a measurement, further down the page.
+gslbd is an authoritative DNS server for a name that has more than one
+address. It answers with the addresses that are still up, and it can prefer
+a site closer to the client. A query does no heap allocation. That figure
+is a measurement, and the measurement is in the chapter on numbers.
 
 This is a personal project. Copyright (C) 2026 BulzN. A copy that is passed
 on has to keep that notice. The short form is under [License](#license).
 
-## Status
+## Contents
+
+1. [The problem](#1-the-problem)
+2. [What others had already built](#2-what-others-had-already-built)
+3. [The design](#3-the-design)
+4. [Inventory of what the tree does](#inventory-of-what-the-tree-does)
+5. [Numbers](#numbers)
+6. [Testing](#testing)
+7. [Capacity](#capacity-1-billion-queriess-with-0-errors)
+8. [Why it is fast, and why it is written in Go](#why-it-is-fast)
+9. [Ideas taken from other systems](#ideas-taken-from-gdnsd)
+10. [Mathematics](#mathematics)
+11. [Failure detection](#failure-detection)
+12. [Throughput per CPU cycle](#throughput-per-cpu-cycle)
+13. [Telemetry](#telemetry)
+14. [Selection model](#selection-model)
+15. [Release and running](#release)
+16. [What is not built, and what remains](#deliberately-not-built)
+17. [References](#references)
+18. [License](#license)
+
+## 1. The problem
+
+A resolver asks for a name. Behind that name sit several backends, in one
+site or in several. Some of those backends fail. Some fail only for part
+of their traffic. The path from this node to a backend can fail while the
+backend itself is well. Clients cache. Resolvers cache. An answer that was
+right a few seconds ago can send traffic to a machine that is already gone.
+
+The same server is also a reflector. A spoofed query can make it send a
+larger answer to a victim. A flood of queries can fill the socket buffers
+and starve the queries that matter.
+
+A useful server therefore has to do four things at once.
+
+1. Speak DNS correctly, including the negative answers, the EDNS options,
+   and the cases a hostile client will send.
+2. Decide which backends may be answered, from health, geography, weight,
+   and the operator's own override, and do that without putting a lock on
+   the query path.
+3. Keep the query path cheap enough that the kernel, and not the handler,
+   is the limit.
+4. Survive the day when the network, the backends, or the operator's own
+   configuration misbehave.
+
+Health is the hard part of the second duty. A backend that is dead is easy
+to see. A backend that loses one probe in four is not. Loss on a real path
+comes in bursts, so a detector that assumes each probe fails on its own
+will promise a false-alarm rate it cannot keep. One node's view of a
+backend can also be wrong, because the node's own network is partitioned.
+Withdrawing a name on that single view is how a healthy site disappears.
+
+The rest of this document is how those duties were built, which published
+results they rest on, and which measurements support the claims.
+
+## 2. What others had already built
+
+The pieces of this problem were solved, separately, by systems that did
+not have to solve all of them at once.
+
+Authoritative servers such as BIND, NSD and Knot already knew how to
+answer DNS, and BIND's Response Rate Limiting showed how a server can
+refuse to be a reflector without refusing a real client. gdnsd treated
+GSLB as a first-class DNS problem: an up-threshold so a dying site is not
+left with all of the traffic, geo maps, and an `admin_state` an operator
+can set. Its later direction is that the server should not do its own
+monitoring, and should take health from elsewhere.
+
+HAProxy and NGINX had already learned which checks an operator needs when
+a backend is half dead: drain, slow start, a faster probe while the state
+is in doubt, and a body that must contain a given string. Those servers
+see the connections. A DNS server does not, so the passive checks and the
+least-connection policies do not carry over. Vinyl Cache had already
+worked out slow start after recovery, a warm standby share, configuration
+generations with instant rollback, and a live query log that costs nothing
+when nobody is reading.
+
+Route 53 keeps an endpoint until fewer than about 18 percent of its
+checkers are healthy, so that one network partition cannot withdraw the
+name. k8gb offers round robin, weighted, failover and geo policies for
+Kubernetes, and takes health from Pod readiness. katran and glb-director
+solve a different problem: they move packets. OpenGSLB attacked the same
+DNS problem as this server, and allocated 64 times per query.
+
+The mathematics used here is older than any of those programs. Weighted
+rendezvous hashing is Thaler and Ravishankar, and Schindelhauer and
+Schomaker. Page's CUSUM, with Lorden's bound and Moustakides' optimality,
+is the detector for a backend that is only partly failed. The Gilbert
+channel is the model for loss that comes in bursts. GCRA is the rate
+limiter. Little's law sizes the checker. Those results are in
+[Mathematics](#mathematics) and [Failure detection](#failure-detection),
+with the papers in [References](#references).
+
+What this server takes from that work is the idea and the published
+behaviour. The code was written for gslbd. The license chapter says why
+that distinction matters.
+
+## 3. The design
+
+The query path reads an immutable snapshot and a set of atomic health
+bits. A reload builds a new snapshot and swaps the pointer. A health flip
+stores one bit. Selection is weighted random, or weighted rendezvous when
+the client should stay with one backend. Rendezvous was chosen over
+Maglev because a DNS pool is small, a table would have to be rebuilt on
+every health change, and a failure should move only the failed backend's
+clients.
+
+Health is probed off the query path. A target shared by several domains
+is probed once. Errors that belong to this host, such as an exhausted file
+descriptor table, never count against a backend. When peers are
+configured, each node publishes its own probe verdicts, and a backend is
+withdrawn only when down votes are a strict majority of the configured
+vantages. A peer that does not answer abstains. One isolated node cannot
+withdraw a backend by itself.
+
+The operator can drain a backend, force it up or down, or change its
+weight, without editing the file. Those overrides survive a reload and a
+restart. The admin port is a control plane. It binds to loopback by
+default. Writes are accepted from loopback only, and only when the Host
+header is an IP address or localhost. There is no login. Anyone with a
+shell on the box can change an override. That is a remaining gap.
+
+On Linux the service prefixes can be announced through the host's BGP
+daemon while gslbd is ready, and withdrawn when the process dies. DNS
+TTLs put a floor on DNS failover. Anycast moves the servers themselves.
+
+Floods are limited twice. Response Rate Limiting uses one GCRA table
+shared by every core, because splitting the table N ways dropped
+legitimate queries. An XDP program can drop a flood in the driver, before
+the socket buffer exists. Neither of those is a substitute for a real NIC
+measurement, which this repository still does not have.
+
+## Inventory of what the tree does
 
 The list below is what the tree does today, and a test covers each item.
 What is missing is missing on purpose, or it is still on the roadmap.
@@ -509,8 +642,8 @@ up in production.
 - **One declaration set instead of five plugins.** This is gdnsd 4's own
   plan, and it was already this project's model.
 - **Separating monitoring from serving.** This is gdnsd 4's direction. Here,
-  the probes never touch the query path, and roadmap item 1 turns health
-  into an input that can come from peers.
+  the probes never touch the query path, and a peer's probe can vote on
+  whether a backend is withdrawn.
 
 ## Ideas taken from HAProxy and NGINX
 
@@ -1078,7 +1211,7 @@ to be the winner's neighbours in the list, so one failure replaced both of a
 client's addresses and sent all of its clients to one neighbour. They are now
 the next backends by score.
 
-See [examples/gslb.yaml](examples/gslb.yaml).
+An annotated configuration is in [examples/gslb.yaml](examples/gslb.yaml).
 
 ## Release
 
@@ -1119,7 +1252,7 @@ container uses [deploy/compose.yaml](deploy/compose.yaml). Kubernetes is
 - **Reload.** `kill -HUP <pid>`. The new config applies atomically, or it is
   rejected and logged. Unchanged health targets keep their state.
 - **Zero-loss upgrade (Linux).** replace the binary on disk, then
-  `kill -USR2 <pid>`. Here's what happens.
+  `kill -USR2 <pid>`. The handover is this.
   1. The running process starts the new binary and passes it the DNS and
      admin sockets (pingora's model, and the same idea as gdnsd's `replace`).
   2. Both processes serve the same sockets until the new one reports ready.
