@@ -22,11 +22,13 @@ jobs:
         # lint and vuln: static. test: unit, race detector. dst: deterministic
         # simulation. e2e: the real binary. chaos: XDP, tunnels, packet loss
         # (privileged container). k8s-e2e: kind with the restricted PSS.
-        target: [lint vuln, test, dst, e2e, chaos, k8s-e2e]
+        # secrets: gitleaks over every commit (hence the full history).
+        target: [lint vuln, secrets, test, dst, e2e, chaos, k8s-e2e]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ matrix.target == 'secrets' && 0 || 1 }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod

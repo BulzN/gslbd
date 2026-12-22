@@ -1,0 +1,7 @@
+# Findings gitleaks reports that are not secrets. One fingerprint per line,
+# as gitleaks prints it.
+# The RFC 9018 appendix A test key, public in the RFC, in the commits that
+# hold it from before its line was marked gitleaks:allow.
+78524771b4a6b6b35238e9f56ce36fb9dbff849f:internal/dnsserver/cookie_test.go:generic-api-key:37
+1842a8bb19de10c90e29e144b3408aee844f58ae:internal/dnsserver/cookie_test.go:generic-api-key:37
+0b93d25d684a2ae5acb63d1d1e407c93256c8d6a:internal/dnsserver/cookie_test.go:generic-api-key:37

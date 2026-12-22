@@ -34,7 +34,7 @@ func mustHex(t *testing.T, s string) []byte {
 
 // RFC 9018 appendix A test vectors, verbatim from the RFC text.
 func TestRFC9018Vectors(t *testing.T) {
-	const secret1 = "e5e973e5a6b2a43f48e7dc849e37bfcf"
+	const secret1 = "e5e973e5a6b2a43f48e7dc849e37bfcf" // the RFC's public test key. gitleaks:allow
 	for _, tc := range []struct {
 		name, client, ip, secret string
 		ts                       uint32
