@@ -590,7 +590,7 @@ func targetOf(cfg *config.Config, d *config.Domain, b *config.Backend) (health.T
 	return health.Target{
 		Addr: netip.AddrPortFrom(b.IP, port),
 		Spec: health.Spec{
-			Type: ch.Type, Path: ch.Path, Host: ch.Host,
+			Type: ch.Type, Path: ch.Path, Host: ch.Host, Send: ch.Send, Query: ch.Query, QType: ch.QTypeCode,
 			ExpectLo: ch.ExpectLo, ExpectHi: ch.ExpectHi,
 			Interval: ch.Interval.D(), FastInterval: ch.FastInterval.D(), Timeout: ch.Timeout.D(), ExpectBody: ch.ExpectBody,
 			Rise: ch.Rise, Fall: ch.Fall, TLSSkipVerify: ch.TLSSkipVerify,

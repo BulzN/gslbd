@@ -34,7 +34,10 @@ import (
 // Spec describes how to probe a target. It is comparable, so a Target can be
 // a map key and identical probes are deduplicated.
 type Spec struct {
-	Type          string // tcp, http, https
+	Type          string // tcp, udp, http, https, dns
+	Send          string // tcp, udp: written after connecting
+	Query         string // dns: name to ask for, fully qualified
+	QType         uint16 // dns: record type to ask for
 	Path          string
 	Host          string
 	ExpectLo      int
@@ -42,7 +45,7 @@ type Spec struct {
 	Interval      time.Duration
 	FastInterval  time.Duration // probe gap while the verdict is in doubt, 0 means Interval
 	Timeout       time.Duration
-	ExpectBody    string // http, https: must appear in the first 4 KiB of the body
+	ExpectBody    string // must appear in the first 4 KiB of the body (http, https), of what the backend sends (tcp, udp), or in an answer record (dns)
 	Rise          int
 	Fall          int
 	TLSSkipVerify bool
@@ -418,14 +421,11 @@ func (c *Checker) newCheckFunc(t Target) checkFunc {
 		defer cancel()
 		return base(ctx, network, addr)
 	}
-	if t.Spec.Type == "tcp" {
-		return func(ctx context.Context) error {
-			conn, err := dial(ctx, "tcp", addr)
-			if err != nil {
-				return err
-			}
-			return conn.Close()
-		}
+	switch t.Spec.Type {
+	case "tcp", "udp":
+		return streamCheck(dial, t.Spec.Type, addr, t.Spec.Send, t.Spec.ExpectBody)
+	case "dns":
+		return dnsCheck(dial, addr, t.Spec.Query, t.Spec.QType, t.Spec.ExpectBody)
 	}
 
 	// A fresh connection per probe (no keep-alive): a pooled connection can

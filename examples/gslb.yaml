@@ -62,7 +62,7 @@ zones:
 
 checks:
   web:
-    type: http              # tcp, http or https
+    type: http              # tcp, udp, http, https or dns
     path: /healthz
     expect: "200-299"
     interval: 2s
@@ -74,6 +74,19 @@ checks:
     #                       # fall does not apply to it. gslbd -check shows what it means.
     # fast_interval: 500ms  # probe gap while a backend is changing state
     # expect_body: ok       # text the first 4 KiB of the body must contain
+  # resolver:               # a DNS backend: this record must exist
+  #   type: dns             # (port 53 unless set)
+  #   query: health.example.com
+  #   qtype: A
+  #   expect_body: 192.0.2.1  # optional, in the record's data
+  #   interval: 2s
+  #   timeout: 1s
+  # redis:                  # tcp or udp: send, then expect it in the reply
+  #   type: tcp
+  #   send: "PING\r\n"
+  #   expect_body: "+PONG"
+  #   interval: 2s
+  #   timeout: 1s
 
 # Client network -> region. Clients come from EDNS Client Subnet when the
 # resolver sends it, else the resolver address. Longest prefix wins.
