@@ -7,7 +7,10 @@ TEST_IMAGE ?= gslbd-test
 RUN_FLAGS  := --rm -v "$(CURDIR)":/src -v "$(shell go env GOMODCACHE)":/go/pkg/mod -w /src -e GOFLAGS=-mod=mod \
 	-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src
 DOCKER     := docker run $(RUN_FLAGS) $(TEST_IMAGE)
-PRIV       := docker run --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON --cap-add SYS_ADMIN $(RUN_FLAGS) $(TEST_IMAGE)
+# apparmor=unconfined: Docker's default AppArmor profile denies the mount that
+# ip netns add needs, even with CAP_SYS_ADMIN (Ubuntu hosts, CI included).
+PRIV       := docker run --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON --cap-add SYS_ADMIN \
+	--security-opt apparmor=unconfined $(RUN_FLAGS) $(TEST_IMAGE)
 
 .PHONY: all test lint fuzz bench dst determinism test-image e2e e2e-local loadtest chaos generate corpus image k8s-e2e vuln sbom check
 
