@@ -22,7 +22,8 @@ jobs:
         # lint and vuln: static. test: unit, race detector. dst: deterministic
         # simulation. e2e: the real binary. chaos: XDP, tunnels, packet loss
         # (privileged container). k8s-e2e: kind with the restricted PSS.
-        target: [lint vuln, test, dst, e2e, chaos, k8s-e2e]
+        # ui-check: the embedded page is what its sources build to.
+        target: [lint vuln, test, dst, e2e, chaos, k8s-e2e, ui-check]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

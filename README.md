@@ -36,7 +36,15 @@ What is missing is missing on purpose, or it is still on the roadmap.
 - Operator overrides at run time, without a config change: drain a backend,
   force it up or down, or scale its weight, with `PUT /api/v1/pins/<address>`.
   They are kept in a file and survive reloads, restarts and upgrades
-  (HAProxy's `set server state` and `set weight`, gdnsd's `admin_state`)
+  (HAProxy's `set server state` and `set weight`, gdnsd's `admin_state`).
+  Every change is logged with the address, the value before and after, and
+  the client that made it
+- An operator page on the admin port (`http://127.0.0.1:9353/`): every
+  domain and backend, what DNS does with it and why, search, a filter for
+  what needs attention, and the overrides above, refreshed every 2 seconds.
+  Built from Arc components, embedded in the binary. Its cost does not grow
+  with the configuration: 10,000 backends render as pages of 200, at 32 ms
+  of browser main-thread work per refresh and a flat heap over 150 refreshes
 - Health checks that can look at the body (`expect_body`) and that probe
   faster while a backend is changing state (`fast_interval`), both from
   HAProxy
@@ -252,6 +260,9 @@ It runs on Linux only. On macOS, `make e2e` runs it in Docker.
 | Pins drain or force a backend at once, the drained one stays out even when failing open, and pins survive a reload and a restart | `TestBackendPins` |
 | Anycast over real eBGP between two BIRDs: announced when ready, withdrawn when the DNS self-check fails (0.7–0.8 s) and back (0.4 s), withdrawn 2–3 ms after SIGKILL with no gslbd code running, no gap across a SIGUSR2 upgrade, withdrawn at SIGTERM while still answering | `TestChaosAnycastBGP`, `TestTUNRoutes` (`make chaos`) |
 | A weight override splits answers as computed, a down pin comes back when failing open like a real outage, cross-site and rebound-host requests are refused, and overrides survive a restart | `TestBackendOverrides` |
+| The operator page in headless Chromium against the real binary: it shows the status, drains and reweights through its dialog (and DNS follows), picks up a change made with curl by itself, shows a write refused for its Host (DNS rebinding) instead of hiding it, and meets no Content-Security-Policy violation | `TestUI` |
+| The page at 2,000 domains and 10,000 backends: one page of 200 rows in the DOM (13,097 nodes), first render 0.5 s, 32 ms of main-thread work per refresh, a heap flat at 39.4 MB over 150 refreshes (`E2E_UI_REFRESHES=150`), its counts equal to the status API's, search, the attention filter, paging and an override from page 2 each under a second, and 0 of 50,123 DNS queries failed meanwhile (p99 0.8 ms) | `TestUILoad` |
+| Quorum with two stand-in peers: one down vote of three keeps a backend, two withdraw it in 0.5 s, a peer that stops answering abstains and is counted and logged once, and a 0.1 peer whose status is over 1 MiB is still read | `TestQuorumPeers` |
 | Rendezvous movement, a failure moves only its own clients, an addition takes only for itself, weights only move clients one way, shares match weights, order does not matter, several answers lose only the failed one | `TestMovement*` |
 | A 200 whose body lacks `expect_body` is down, and comes back with the body | `TestHealthExpectBody` |
 | A dns check (SERVFAIL), a udp send/expect check (no answer) and a tcp banner check (`554` instead of `220`) each take their backend down and bring it back | `TestHealthCheckTypes` |
@@ -1117,8 +1128,15 @@ container uses [deploy/compose.yaml](deploy/compose.yaml). Kubernetes is
   follow the new PID (for example, systemd needs `NotifyAccess` or a PID
   file). In Kubernetes, use rolling pod replacement instead.
 - **Admin endpoints** (`127.0.0.1:9353`).
-  - read-only, `/metrics`, `/healthz`, `/readyz`, `/api/v1/status`,
-    `/api/v1/log`, `/api/v1/config/generations`, `/debug/pprof/`
+  - read-only, `/` (the operator page), `/metrics`, `/healthz`, `/readyz`,
+    `/api/v1/status`, `/api/v1/votes`, `/api/v1/log`,
+    `/api/v1/config/generations`, `/debug/pprof/`
+  - `/api/v1/status` is compact JSON (pipe it to `jq`), gzipped for clients
+    that accept it. It is linear in the backends: at 10,000 it is 2.5 MB
+    (about 75 KB gzipped) and takes about 6 ms and 7 MB of garbage to
+    build, so each open page costs that every 2 seconds.
+  - `/api/v1/votes` is what peers read for the quorum: address -> up, for
+    checked backends whose probe has answered, about 20 bytes an address.
   - write, accepted from loopback clients only (KINDNS, restrict management
     access), `POST /api/v1/config/use`, and
     `PUT /api/v1/pins/<address>?state=auto|up|drain|down&weight=<percent>`.
@@ -1137,6 +1155,8 @@ container uses [deploy/compose.yaml](deploy/compose.yaml). Kubernetes is
     restart clears them. An entry at weight 100 is written as a bare state
     string, the 0.1 format, so a rollback to 0.1 can read the file.
     Overrides are per process, so on several nodes set them on each one.
+    Each accepted change is logged (`override set`, with `addr`, `from`,
+    `to` and `remote`), which is the record of who steered traffic by hand.
     A write must name the server by IP address or `localhost` in `Host`,
     and requests a browser marks cross-site are refused, so a web page
     cannot use an operator's browser (or a host name rebound to
@@ -1211,10 +1231,16 @@ Items that only decorate the server wait until the API they would sit on
 exists.
 
 1. **Multi-vantage health with quorum.** Done. `health.peers` lists other
-   admin URLs. Each publishes `local_up`, which is its own probe, and DNS
+   admin URLs. Each publishes its own probe's verdicts at `/api/v1/votes`
+   (0.1 peers: `local_up` in the status, still read), and DNS
    withdraws a backend only when down votes are a strict majority of the
    configured vantages. A peer that does not answer abstains, so one node
    cut off from the others cannot withdraw backends by itself.
+   `gslb_quorum_peer_reads_total{result}` counts the reads, and a peer that
+   starts failing is logged once. Before 0.2, peers read each other's full
+   status through a 1 MiB limit: past about 2,300 backends every read failed,
+   every peer abstained, and with peers set no backend could be withdrawn.
+   `TestQuorumPeers` fails on that code.
 2. **Anycast announcement.** Done, without GoBGP. gslbd keeps routes in a
    kernel table through a TUN device that dies with the process, and the
    host's BIRD or FRR exports them (see Run). Embedding GoBGP was measured
@@ -1243,9 +1269,21 @@ exists.
    that queried, and the useful data (RUM beacons, RIPE Atlas) comes from
    outside the DNS path anyway. Write what you measure into an MMDB with
    `region` records (`mmdbwriter`) and point `geoip.database` at it.
-6. **UI** with Arc (uiarc.dev) on top of `/api/v1/status` and the write API,
-   embedded with `go:embed`. It comes last because operators use it during
-   incidents, and an incident UI over an API that doesn't exist is decoration.
+6. **UI.** Done. A React page built from Arc's free components (MIT) in
+   [ui/](ui/), compiled into `internal/admin/ui` and embedded with
+   `go:embed`, so a Go build needs no Node. `make ui` builds it in a pinned
+   Node image and `make ui-check` (CI) fails when the committed files are
+   not what the sources build to; the build is byte-identical on macOS and
+   Linux. It reads `/api/v1/status` and writes `/api/v1/pins`, from the same
+   origin, so the loopback, Host and cross-site checks apply to it as to
+   curl, under a Content-Security-Policy that allows scripts from the page
+   only. It is deliberately small: no login (bind the admin port to
+   loopback and use an SSH tunnel), no configuration editor (the file is
+   the source of truth, reviewed like code), no query log view yet.
+   Costs, measured: 0.7 MB in the binary; per refresh the server builds
+   the status (linear in backends, above) and the browser does O(backends)
+   plain JavaScript and O(page) DOM work, because unchanged domains are not
+   re-rendered and a page holds about 200 backends.
 7. **Real-hardware capacity test** (see Capacity), with a USL fit. Native
    XDP is tested on a veth pair (`TestXDPFloodFilter`). A host whose only
    physical NIC is the SSH uplink cannot be the measurement machine. A
@@ -1269,7 +1307,8 @@ exists.
 | [internal/health/](internal/health/) | Probes and the atomic health verdicts |
 | [internal/state/](internal/state/) | The immutable snapshot and the selection algorithm |
 | [internal/dnsserver/](internal/dnsserver/) | Wire-format responder, UDP/TCP serving. `unsafe` exists only in `udp_linux.go`. |
-| [internal/admin/](internal/admin/) | Admin HTTP, liveness, readiness, Prometheus, status API, pprof |
+| [internal/admin/](internal/admin/) | Admin HTTP, liveness, readiness, Prometheus, status and override API, the embedded page, pprof |
+| [ui/](ui/) | The operator page: React, Arc components (MIT, in `ui/src/components/arc`), built by `make ui` |
 | [internal/telemetry/](internal/telemetry/) | Exponential histograms, metric model, OTLP/JSON exporter, OTel log handler |
 | [internal/querylog/](internal/querylog/) | VSL-style live query log and its query language |
 | [internal/dnstap/](internal/dnstap/) | dnstap over Frame Streams, fed by the query log |
