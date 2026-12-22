@@ -121,3 +121,92 @@ domains:
 		t.Fatal("no successful peer read counted")
 	}
 }
+
+// TestQuorumSlowPeers: peers that hang (each read waits out the 500 ms
+// client timeout) do not slow the reads of the others. Every peer is read
+// in the same round, at once, so a round takes the slowest read, not their
+// sum: with three hanging peers, read one after another, a round would take
+// 1.5 s and the answering peer would be read about every 1.5 s instead of
+// every second. Eight seconds is long enough that those two cadences
+// cannot be confused by one missed tick.
+func TestQuorumSlowPeers(t *testing.T) {
+	a := newBackend(t, "127.0.0.88")
+	fast := newPeer(t, a.IP)
+	var hangs []string
+	for range 3 {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		}))
+		t.Cleanup(srv.Close)
+		hangs = append(hangs, srv.URL)
+	}
+	cfg := zone + fastCheck + fmt.Sprintf(`health: {peers: [%q, %q, %q, %q]}
+domains:
+  - name: slow.gslb.test
+    check: web
+    backends: [%s]
+`, hangs[0], hangs[1], hangs[2], fast.srv.URL, a.yaml(""))
+	d := startDaemon(t, cfg)
+	d.waitAnswers(5*time.Second, func() *dns.Msg { return q("slow.gslb.test", dns.TypeA) }, a.IP)
+
+	start := fast.reads.Load()
+	time.Sleep(8 * time.Second)
+	n := fast.reads.Load() - start
+	t.Logf("the answering peer was read %d times in 8 s, next to 3 hanging ones", n)
+	if n < 6 {
+		t.Fatalf("the answering peer was read %d times in 8 s: the hanging peers hold up the round", n)
+	}
+}
+
+// TestQuorumSameAddrTwoPorts: one IP on two ports is two probes. Peers that
+// vote one port down withdraw that name only. Keyed by IP, the two probes
+// would share one vote and both names would move together.
+func TestQuorumSameAddrTwoPorts(t *testing.T) {
+	web, api := newBackend(t, "127.0.0.90"), newBackend(t, "127.0.0.90")
+	webKey := fmt.Sprintf("%s:%d", web.IP, web.Port)
+	apiKey := fmt.Sprintf("%s:%d", api.IP, api.Port)
+	p1, p2 := newPeer(t, webKey, apiKey), newPeer(t, webKey, apiKey)
+	cfg := zone + fastCheck + fmt.Sprintf(`health: {peers: [%q, %q]}
+domains:
+  - name: web.gslb.test
+    check: web
+    on_all_down: servfail
+    backends: [%s]
+  - name: api.gslb.test
+    check: web
+    on_all_down: servfail
+    backends: [%s]
+`, p1.srv.URL, p2.srv.URL, web.yaml(""), api.yaml(""))
+	d := startDaemon(t, cfg)
+	webQ := func() *dns.Msg { return q("web.gslb.test", dns.TypeA) }
+	apiQ := func() *dns.Msg { return q("api.gslb.test", dns.TypeA) }
+	d.waitAnswers(5*time.Second, webQ, web.IP)
+	d.waitAnswers(5*time.Second, apiQ, api.IP)
+
+	p1.down.Store(webKey)
+	p2.down.Store(webKey)
+	d.waitAnswers(5*time.Second, webQ) // withdrawn: SERVFAIL, no address
+	d.waitAnswers(time.Second, apiQ, api.IP)
+
+	resp, err := http.Get("http://" + d.Admin + "/api/v1/votes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var votes map[string]bool
+	if err := json.NewDecoder(resp.Body).Decode(&votes); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := votes[webKey]; !ok {
+		t.Fatalf("votes lack %s: %v", webKey, votes)
+	}
+	if _, ok := votes[apiKey]; !ok {
+		t.Fatalf("votes lack %s: %v", apiKey, votes)
+	}
+	if _, ok := votes[web.IP]; ok {
+		t.Fatalf("votes still keyed by IP alone: %v", votes)
+	}
+}

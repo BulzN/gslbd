@@ -85,6 +85,7 @@ func (d *Domain) ClientAware() bool { return d.Affinity || d.Geo }
 // Backend is one answer candidate.
 type Backend struct {
 	Addr     netip.Addr
+	Probe    netip.AddrPort // health target; zero when the backend is not checked
 	Weight   uint32
 	Priority uint32
 	Region   uint16         // 0: none
@@ -92,6 +93,16 @@ type Backend struct {
 	hash     uint64         // of Addr, for rendezvous hashing
 	pin      *atomic.Uint32 // operator override, see Override, nil for none
 	picks    *atomic.Uint64 // sampled first answers, with affinity only, see Answers
+}
+
+// VoteKey is the identity peers use for this backend's probe. Two domains
+// can list the same IP on different ports, and those are different probes.
+// An unchecked backend has no vote.
+func (b Backend) VoteKey() string {
+	if b.Probe.IsValid() {
+		return b.Probe.String()
+	}
+	return b.Addr.String()
 }
 
 // answerSample is how many queries go by for each one counted in picks.
@@ -653,6 +664,7 @@ func BuildPinned(cfg *config.Config, statuses map[health.Target]*health.Status, 
 				if b.Health = statuses[t]; b.Health == nil {
 					return nil, fmt.Errorf("domain %s: no health status for %s", dc.Name, t.Addr)
 				}
+				b.Probe = t.Addr
 			}
 			d.Geo = d.Geo || b.Region != 0
 			if b.Addr.Is4() {

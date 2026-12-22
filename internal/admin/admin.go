@@ -214,9 +214,9 @@ func Handler(o Options) http.Handler {
 		_ = zw.Close()
 		gzipWriters.Put(zw)
 	})
-	// Peers (health.peers) read this node's probe verdicts here: address ->
-	// up, for checked backends whose probe has answered. It is the part of
-	// the status a quorum needs, about 20 bytes an address.
+	// Peers (health.peers) read this node's probe verdicts here: probe
+	// address:port -> up, for checked backends whose probe has answered.
+	// The address alone is not enough: one IP on two ports is two probes.
 	mux.HandleFunc("GET /api/v1/votes", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(votes(snap.Load()))
@@ -332,7 +332,7 @@ func votes(s *state.Snapshot) map[string]bool {
 			for i := range bs {
 				if h := bs[i].Health; h != nil {
 					if info := h.Info(); info.Checked {
-						m[bs[i].Addr.String()] = info.Up
+						m[bs[i].VoteKey()] = info.Up
 					}
 				}
 			}

@@ -1,9 +1,10 @@
 # Contributing
 
 A change is easier to review when the tests have already been run. Run
-`make check` before sending one. It runs lint, the vulnerability scan, the
-unit tests, the deterministic simulation and the end to end suites. The
-Linux suites run in a container, so Docker is the only extra requirement.
+`make check` before sending one. It runs lint, the secret scan, the
+vulnerability scan, the unit tests, the deterministic simulation and the
+end to end suites. The Linux suites run in a container, so Docker is the
+only extra requirement.
 
 Rules the project keeps.
 
