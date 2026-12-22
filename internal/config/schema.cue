@@ -60,6 +60,12 @@ import (
 		otlp_endpoint?:   "" | =~"^https?://"
 		export_interval?: #Duration
 	}
+	anycast?: {
+		// The DNS service addresses to announce through the host's BGP daemon.
+		prefixes: [...net.IPCIDR]
+		table?:    int & >=1 & <=4294967295
+		interval?: #Duration
+	}
 	dnstap?: {
 		// A unix socket path, or host:port over TCP.
 		address?:  string

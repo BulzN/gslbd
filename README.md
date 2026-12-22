@@ -19,6 +19,11 @@ What is missing is missing on purpose, or it is still on the roadmap.
 - One selection model that covers round robin, weighted, failover, geo
   steering with ordered fallback regions, sticky client affinity, an
   up-threshold, and fail-open
+- Geo steering from configured prefixes and from a GeoIP database (MaxMind,
+  IPinfo, or your own measurements), by country, continent or named region
+- Anycast on Linux: the service prefixes are announced through the host's
+  BGP daemon only while gslbd is ready and answering, and withdrawn with the
+  process on a crash
 - Linux UDP served with batched `recvmmsg`/`sendmmsg` on the runtime netpoller,
   with `IPV6_PKTINFO`/`IP_PKTINFO` so wildcard binds reply from the address
   that was queried
@@ -245,6 +250,7 @@ It runs on Linux only. On macOS, `make e2e` runs it in Docker.
 | Scapy packets and a flood through real kernel ipip, sit, ip6tnl, wireguard and vxlan devices with the filter attached, and a cookie resolver kept alive. GRE is refused by this kernel and only covered by the corpus | `TestXDPTunnelPackets`, `TestXDPTunnelFlood` |
 | The same rendezvous vectors on six architectures, including big endian and 32 bit | `TestVectors`, `make determinism` |
 | Pins drain or force a backend at once, the drained one stays out even when failing open, and pins survive a reload and a restart | `TestBackendPins` |
+| Anycast over real eBGP between two BIRDs: announced when ready, withdrawn when the DNS self-check fails (0.7–0.8 s) and back (0.4 s), withdrawn 2–3 ms after SIGKILL with no gslbd code running, no gap across a SIGUSR2 upgrade, withdrawn at SIGTERM while still answering | `TestChaosAnycastBGP`, `TestTUNRoutes` (`make chaos`) |
 | A weight override splits answers as computed, a down pin comes back when failing open like a real outage, cross-site and rebound-host requests are refused, and overrides survive a restart | `TestBackendOverrides` |
 | Rendezvous movement, a failure moves only its own clients, an addition takes only for itself, weights only move clients one way, shares match weights, order does not matter, several answers lose only the failed one | `TestMovement*` |
 | A 200 whose body lacks `expect_body` is down, and comes back with the body | `TestHealthExpectBody` |
@@ -1144,6 +1150,42 @@ container uses [deploy/compose.yaml](deploy/compose.yaml). Kubernetes is
 - **Wildcard binds** (`:53`) are safe on multi-homed and anycast hosts on
   Linux, because replies leave from the queried address (PKTINFO). Elsewhere
   gslbd logs a warning. List explicit addresses instead.
+- **Anycast (Linux).** `anycast: {prefixes: [192.0.2.53/32], table: 100}`
+  keeps a route to each prefix in kernel table 100 while gslbd is ready and
+  its DNS self-check answers (checked every `interval`, default 1 s). The
+  host's BGP daemon exports that table. gslbd does not speak BGP.
+  - Withdrawn after 3 failed self-checks, at once when not ready, and first
+    thing on SIGTERM, so resolvers move away during `shutdown_delay` while
+    gslbd still answers. Announced again after 2 good checks.
+  - The routes go through a TUN device (`gslb0`, `gslb1`, ...) that only
+    exists while the process holds it open. SIGKILL, a crash or the OOM
+    killer withdraw the routes with no gslbd code running.
+  - A SIGUSR2 upgrade announces from the new process before the old one
+    withdraws, so the prefix never leaves the table.
+  - A hung process keeps its routes, as an embedded BGP speaker would until
+    its hold timer. The liveness probe on `/healthz` (Kubernetes) or an
+    external watchdog has to kill it.
+  - Put the service addresses on `lo` yourself (they must stay local even
+    while withdrawn), and give gslbd `CAP_NET_ADMIN` and `/dev/net/tun`.
+
+  BIRD 2, the configuration `TestChaosAnycastBGP` runs.
+
+  ```
+  protocol kernel gslb {
+      kernel table 100;
+      learn;           # routes gslbd adds
+      scan time 1;
+      ipv4 { import all; export none; };
+  }
+  protocol bgp upstream {
+      local 10.0.0.1 as 65001;
+      neighbor 10.0.0.2 as 65000;
+      ipv4 { import none; export where proto = "gslb"; };
+  }
+  ```
+
+  FRR does the same with `ip import-table 100` in zebra and
+  `redistribute table 100` under `address-family ipv4 unicast` in bgpd.
 
 ## Deliberately not built
 
@@ -1173,10 +1215,14 @@ exists.
    withdraws a backend only when down votes are a strict majority of the
    configured vantages. A peer that does not answer abstains, so one node
    cut off from the others cannot withdraw backends by itself.
-2. **Anycast announcement.** Use GoBGP to announce the DNS service IPs, and
-   withdraw them when gslbd is unhealthy or not ready. DNS TTLs and resolver
-   caching put a floor on DNS failover. Anycast moves the DNS servers
-   themselves.
+2. **Anycast announcement.** Done, without GoBGP. gslbd keeps routes in a
+   kernel table through a TUN device that dies with the process, and the
+   host's BIRD or FRR exports them (see Run). Embedding GoBGP was measured
+   first: a do-nothing GoBGP server is a 23 MB binary over 144 modules,
+   with viper, hcl, logrus, afero and gRPC among them, each one more
+   component to track under CRA Art. 13(5), and a BGP parser inside the DNS
+   process. What it would buy over this design is withdrawal on a hang
+   (by hold timer), which the `/healthz` liveness probe already covers.
 3. **A write API with persisted overrides.** Done. Drain, force up, force
    down and weight, per address, in `PUT /api/v1/pins/<address>`, kept in
    `lifecycle.pins_file`. It's gdnsd's `admin_state` with an API in front.
@@ -1228,6 +1274,7 @@ exists.
 | [internal/querylog/](internal/querylog/) | VSL-style live query log and its query language |
 | [internal/dnstap/](internal/dnstap/) | dnstap over Frame Streams, fed by the query log |
 | [internal/geoip/](internal/geoip/) | MMDB (MaxMind, IPinfo, your own) to a range table of regions |
+| [internal/anycast/](internal/anycast/) | anycast routes through a TUN device that dies with the process |
 | [internal/rrl/](internal/rrl/) | Response Rate Limiting (GCRA, lock-free shared table) |
 | [internal/dnssec/](internal/dnssec/) | Zone signing, BIND key files, NSEC, CDS/CDNSKEY, CSYNC |
 | [internal/sim/](internal/sim/) | Deterministic simulation (wasip1 guest, wazero host) |
