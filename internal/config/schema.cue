@@ -114,8 +114,13 @@ import (
 }
 
 #Check: {
-	type:  "tcp" | "http" | "https"
+	type:  "tcp" | "udp" | "http" | "https" | "dns"
 	port?: #Port
+	// tcp, udp: written after connecting, or as the datagram.
+	send?: string & strings.MaxRunes(1024)
+	// dns: the question; a record of this name and type must exist.
+	query?: #Name
+	qtype?: =~"^[A-Za-z0-9]+$"
 	path?: =~"^/"
 	host?: string
 	// A status or a status range, e.g. 200 or "200-299".

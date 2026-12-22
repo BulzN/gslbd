@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/BulzN/gslbd/internal/qos"
+	"github.com/miekg/dns"
 
 	"gopkg.in/yaml.v3"
 )
@@ -194,8 +195,8 @@ type ZoneDNSSEC struct {
 
 // Check is a named health check template referenced by domains.
 type Check struct {
-	Type     string   `yaml:"type"` // tcp, http, https
-	Port     uint16   `yaml:"port"` // 0: use the backend port
+	Type     string   `yaml:"type"` // tcp, udp, http, https, dns
+	Port     uint16   `yaml:"port"` // 0: use the backend port (dns: 53)
 	Path     string   `yaml:"path"`
 	Host     string   `yaml:"host"`   // Host header and TLS server name
 	Expect   string   `yaml:"expect"` // status range, e.g. "200-299"
@@ -209,8 +210,18 @@ type Check struct {
 	Timeout      Duration `yaml:"timeout"`
 	// ExpectBody must appear in the first 4 KiB of the response (http and
 	// https), for a health endpoint that answers 200 with a body saying it
-	// is degraded. Empty: the status alone decides.
-	ExpectBody    string `yaml:"expect_body"`
+	// is degraded. Empty: the status alone decides. For tcp and udp it must
+	// appear in what the backend sends back, and for dns in the data of an
+	// answer record (as dig prints it, "192.0.2.1").
+	ExpectBody string `yaml:"expect_body"`
+	// Send is written after connecting (tcp) or as the datagram (udp), for
+	// a protocol where the client speaks first ("PING\r\n").
+	Send string `yaml:"send"`
+	// Query and QType are the question of a dns check: a record that must
+	// exist, of type QType (default A).
+	Query         string `yaml:"query"`
+	QType         string `yaml:"qtype"`
+	QTypeCode     uint16 `yaml:"-"` // parsed from QType
 	Rise          int    `yaml:"rise"`
 	Fall          int    `yaml:"fall"`
 	TLSSkipVerify bool   `yaml:"tls_skip_verify"`
@@ -423,8 +434,12 @@ func (c *Config) applyDefaults() {
 		}
 		setDefault(&ch.Rise, 2)
 		setDefault(&ch.Fall, 3)
-		if ch.Type == "http" || ch.Type == "https" {
+		switch ch.Type {
+		case "http", "https":
 			setDefault(&ch.Path, "/")
+		case "dns":
+			setDefault(&ch.Port, 53)
+			setDefault(&ch.QType, "A")
 		}
 		c.Checks[name] = ch
 	}
@@ -577,9 +592,29 @@ func (c *Config) validate() error {
 
 func (c *Config) validateCheck(_ string, ch *Check) error {
 	switch ch.Type {
-	case "tcp", "http", "https":
+	case "tcp", "udp", "http", "https", "dns":
 	default:
-		return fmt.Errorf("type %q: must be tcp, http or https", ch.Type)
+		return fmt.Errorf("type %q: must be tcp, udp, http, https or dns", ch.Type)
+	}
+	if ch.Send != "" && ch.Type != "tcp" && ch.Type != "udp" {
+		return errors.New("send needs a tcp or udp check")
+	}
+	if len(ch.Send) > 1024 {
+		return errors.New("send is longer than 1024 bytes")
+	}
+	if (ch.Query != "" || ch.QType != "") != (ch.Type == "dns") {
+		return errors.New("query and qtype belong to dns checks, and a dns check needs query")
+	}
+	if ch.Type == "dns" {
+		if err := ValidName(canonical(ch.Query)); err != nil {
+			return fmt.Errorf("query %q: %w", ch.Query, err)
+		}
+		ch.Query = dns.Fqdn(canonical(ch.Query))
+		t, ok := dns.StringToType[strings.ToUpper(ch.QType)]
+		if !ok {
+			return fmt.Errorf("qtype %q: not a DNS record type", ch.QType)
+		}
+		ch.QTypeCode = t
 	}
 	if ch.Timeout <= 0 || ch.Interval <= 0 || ch.Timeout >= ch.Interval {
 		return fmt.Errorf("need 0 < timeout (%v) < interval (%v)", ch.Timeout.D(), ch.Interval.D())
@@ -608,9 +643,6 @@ func (c *Config) validateCheck(_ string, ch *Check) error {
 	}
 	if ch.FastInterval < 0 || ch.FastInterval > ch.Interval {
 		return fmt.Errorf("fast_interval (%v) must be between 0 and interval (%v)", ch.FastInterval.D(), ch.Interval.D())
-	}
-	if ch.ExpectBody != "" && ch.Type == "tcp" {
-		return errors.New("expect_body needs an http or https check")
 	}
 	if len(ch.ExpectBody) > 1024 {
 		return errors.New("expect_body is longer than 1024 bytes")

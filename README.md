@@ -22,7 +22,7 @@ What is missing is missing on purpose, or it is still on the roadmap.
 - Linux UDP served with batched `recvmmsg`/`sendmmsg` on the runtime netpoller,
   with `IPV6_PKTINFO`/`IP_PKTINFO` so wildcard binds reply from the address
   that was queried
-- TCP/HTTP/HTTPS health checks with rise/fall thresholds, jitter, a global
+- TCP, UDP, HTTP, HTTPS and DNS health checks with rise/fall thresholds, jitter, a global
   in-flight limit, and dedup of shared targets. Errors from the prober's own
   host (EMFILE, ENOBUFS, ...) never count against a backend, and transition
   logs are rate limited per target
@@ -247,6 +247,7 @@ It runs on Linux only. On macOS, `make e2e` runs it in Docker.
 | A weight override splits answers as computed, a down pin comes back when failing open like a real outage, cross-site and rebound-host requests are refused, and overrides survive a restart | `TestBackendOverrides` |
 | Rendezvous movement, a failure moves only its own clients, an addition takes only for itself, weights only move clients one way, shares match weights, order does not matter, several answers lose only the failed one | `TestMovement*` |
 | A 200 whose body lacks `expect_body` is down, and comes back with the body | `TestHealthExpectBody` |
+| A dns check (SERVFAIL), a udp send/expect check (no answer) and a tcp banner check (`554` instead of `220`) each take their backend down and bring it back | `TestHealthCheckTypes` |
 | `fast_interval` confirms a failure in about one interval, against three without it | `TestHealthFastInterval` |
 | Geo steering with ECS scope, fallback regions, `up_threshold`, and affinity that moves only a failed backend's clients and moves them back | `TestSteering` |
 | SIGHUP applies atomically, never flaps health, keeps serving on a rejected config, and removes domains | `TestReload` |
@@ -1180,8 +1181,12 @@ exists.
    second host, or a second NIC, is still required.
 8. Smaller items.
    - a dnstap exporter for the query log
-   - more check types, ported from Seesaw's `healthcheck` package
-     (Apache-2.0, github.com/google/seesaw)
+   - more check types from Seesaw's `healthcheck` package. Done: `udp`
+     (send a datagram, want one back), `dns` (a question whose answer must
+     hold a record of that name and type) and `send`/`expect_body` on `tcp`
+     for banner and request/response protocols. Seesaw's ICMP and RADIUS
+     checks are left out: a ping says the host is up, not the service, and
+     RADIUS is one protocol where a udp check covers the common case.
 
 ## Repository layout
 
