@@ -98,15 +98,30 @@ func createWireGuard(t *testing.T, host, srv, hostU, srvU string) {
 	}
 	hp, hpub := key()
 	sp, spub := key()
-	dir := t.TempDir()
-	write := func(n, v string) string {
-		p := filepath.Join(dir, n)
-		if err := os.WriteFile(p, []byte(v), 0o600); err != nil {
+	// The keys go in /etc/wireguard, not in a temporary directory. Ubuntu
+	// 26.04 confines /usr/bin/wg with an AppArmor profile that reads key
+	// files only from there, and the profile attaches to wg in an unconfined
+	// container too (make chaos), so a key in /tmp fails with "fopen:
+	// Permission denied".
+	if err := os.MkdirAll("/etc/wireguard", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(v string) string {
+		f, err := os.CreateTemp("/etc/wireguard", "gslbd-e2e-*.key")
+		if err != nil {
 			t.Fatal(err)
 		}
-		return p
+		t.Cleanup(func() { _ = os.Remove(f.Name()) })
+		_, err = f.WriteString(v)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f.Name()
 	}
-	hf, sf := write("host.key", hp), write("srv.key", sp)
+	hf, sf := write(hp), write(sp)
 	sh(t, "ip", "link", "add", host, "type", "wireguard")
 	sh(t, "ip", "-n", tunNS, "link", "add", srv, "type", "wireguard")
 	// The overlay addresses are fixed by the caller: 10.78.0.2 here, 10.78.0.1 there.
