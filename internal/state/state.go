@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net/netip"
 	"slices"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/BulzN/gslbd/internal/config"
 	"github.com/BulzN/gslbd/internal/dnssec"
+	"github.com/BulzN/gslbd/internal/geoip"
 	"github.com/BulzN/gslbd/internal/health"
 	"github.com/BulzN/gslbd/internal/telemetry"
 )
@@ -38,6 +40,7 @@ type Snapshot struct {
 	domains map[string]*Domain // key: lower-case wire-format name
 	ents    map[string]bool    // empty non-terminals: names with only descendants
 	topo    []topoLevel        // longest prefix first
+	geo     *geoip.Table       // clients no topology prefix matches; nil: none
 	order   [][]uint16         // region id -> itself, then its fallbacks
 }
 
@@ -197,6 +200,9 @@ func (s *Snapshot) regionOf(a netip.Addr) uint16 {
 				return id
 			}
 		}
+	}
+	if s.geo != nil {
+		return s.geo.Lookup(a)
 	}
 	return 0
 }
@@ -616,7 +622,10 @@ func BuildPinned(cfg *config.Config, statuses map[health.Target]*health.Status, 
 		ents:       map[string]bool{},
 	}
 
-	regionID := s.buildTopology(cfg)
+	regionID, err := s.buildTopology(cfg)
+	if err != nil {
+		return nil, err
+	}
 
 	for _, zc := range cfg.Zones {
 		z := buildZone(zc)
@@ -796,8 +805,9 @@ func nameOf(w []byte) string {
 	return b.String()
 }
 
-// buildTopology assigns region ids and indexes the prefixes by length.
-func (s *Snapshot) buildTopology(cfg *config.Config) map[string]uint16 {
+// buildTopology assigns region ids, indexes the prefixes by length, and
+// loads the GeoIP database.
+func (s *Snapshot) buildTopology(cfg *config.Config) (map[string]uint16, error) {
 	ids := map[string]uint16{"": 0}
 	names := make([]string, 0, len(cfg.Topology))
 	for name := range cfg.Topology {
@@ -835,7 +845,46 @@ func (s *Snapshot) buildTopology(cfg *config.Config) map[string]uint16 {
 		s.topo = append(s.topo, topoLevel{bits: key[0], v4: key[1] == 1, m: m})
 	}
 	slices.SortFunc(s.topo, func(a, b topoLevel) int { return cmp.Compare(b.bits, a.bits) })
-	return ids
+
+	if db := cfg.GeoIP.Database; db != "" {
+		var err error
+		if s.geo, err = geoip.Load(db, geoMapping(cfg), func(r geoip.Record) uint16 {
+			if id, ok := ids[r.Region]; ok && r.Region != "" {
+				return id // the database names a region itself
+			}
+			if name, ok := cfg.Countries[r.Country]; ok {
+				return ids[name]
+			}
+			return ids[cfg.Continents[r.Continent]] // "" is 0, no region
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
+}
+
+// geoMapping identifies what the GeoIP mapping function does for cfg, so a
+// reload that changes it does not reuse a cached table: region names in id
+// order, then the country and continent maps.
+func geoMapping(cfg *config.Config) string {
+	names := slices.Sorted(maps.Keys(cfg.Topology))
+	return fmt.Sprint(names, cfg.Countries, cfg.Continents) // fmt sorts map keys
+}
+
+// GeoIP returns the networks of the GeoIP database that map to each region,
+// for gslbd -check. It is nil without a database.
+func GeoIP(cfg *config.Config) (map[string]int, error) {
+	s := Snapshot{Regions: []string{""}}
+	if _, err := s.buildTopology(cfg); err != nil || s.geo == nil {
+		return nil, err
+	}
+	out := map[string]int{}
+	for id, name := range s.Regions {
+		if id > 0 {
+			out[name] = s.geo.Networks[uint16(id)] //nolint:gosec // <= 65535 regions
+		}
+	}
+	return out, nil
 }
 
 func buildZone(zc config.Zone) *Zone {

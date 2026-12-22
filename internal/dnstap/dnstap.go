@@ -16,6 +16,7 @@ package dnstap
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -277,7 +278,9 @@ func (w *Writer) connect() (net.Conn, error) {
 	if strings.HasPrefix(w.addr, "/") {
 		network = "unix"
 	}
-	conn, err := net.DialTimeout(network, w.addr, 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := new(net.Dialer).DialContext(ctx, network, w.addr)
 	if err != nil {
 		return nil, err
 	}
