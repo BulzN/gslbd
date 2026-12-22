@@ -12,7 +12,7 @@ DOCKER     := docker run $(RUN_FLAGS) $(TEST_IMAGE)
 PRIV       := docker run --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON --cap-add SYS_ADMIN \
 	--security-opt apparmor=unconfined --device /dev/net/tun $(RUN_FLAGS) $(TEST_IMAGE)
 
-.PHONY: all test lint fuzz bench dst determinism test-image e2e e2e-local loadtest chaos generate corpus image k8s-e2e vuln sbom check
+.PHONY: all test lint secrets fuzz bench dst determinism test-image e2e e2e-local loadtest chaos generate corpus image k8s-e2e vuln sbom check
 
 all: check
 
@@ -20,7 +20,9 @@ all: check
 # overnight. Bump them on purpose.
 GOLANGCI_LINT_VERSION := v2.16.0
 GOVULNCHECK_VERSION   := v1.11.0
+GITLEAKS_VERSION      := v8.30.1
 GOLANGCI_LINT         := $(CURDIR)/.bin/$(GOLANGCI_LINT_VERSION)/golangci-lint
+GITLEAKS              := $(CURDIR)/.bin/gitleaks-$(GITLEAKS_VERSION)/gitleaks
 
 # Unit tests. The e2e package is left to make e2e, whose image has the tools
 # the suite drives (delv, unbound, iproute2). On Linux, go test ./... would
@@ -36,6 +38,18 @@ $(GOLANGCI_LINT):
 lint: $(GOLANGCI_LINT)
 	$(GOLANGCI_LINT) run ./...
 	GOOS=linux $(GOLANGCI_LINT) run ./...
+
+$(GITLEAKS):
+	GOBIN=$(dir $@) go install github.com/zricethezav/gitleaks/v8@$(GITLEAKS_VERSION)
+
+# No secret in any commit of any branch, nor in what is staged or changed
+# but not yet staged: run it after git add and before git commit. A public
+# test vector is marked gitleaks:allow on its line; .gitleaksignore lists
+# the commits that hold one from before the mark.
+secrets: $(GITLEAKS)
+	$(GITLEAKS) git --no-banner --redact --log-opts="--all" .
+	$(GITLEAKS) git --no-banner --redact --pre-commit --staged .
+	$(GITLEAKS) git --no-banner --redact --pre-commit .
 
 fuzz:
 	go test ./internal/dnsserver -run '^$$' -fuzz FuzzHandle -fuzztime 60s
@@ -137,4 +151,4 @@ vuln:
 	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 
 # Everything a change must pass before it counts as done.
-check: lint vuln test dst e2e chaos k8s-e2e
+check: lint secrets vuln test dst e2e chaos k8s-e2e

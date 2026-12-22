@@ -5,6 +5,8 @@
 *.pprof
 /dist/
 /.bin/
+# agent worktrees of a local Claude Code session
+/.claude/worktrees/
 .DS_Store
 __pycache__/
 *.pyc
