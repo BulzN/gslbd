@@ -1215,10 +1215,10 @@ An annotated configuration is in [examples/gslb.yaml](examples/gslb.yaml).
 
 ## Release
 
-The first public release is `v0.1.0`. Semantic versioning uses `0.1.0` for
-the first release of software that runs. `0.0.1` means the program is not
-ready to run. While the major version stays 0, the configuration and the
-metrics can still change.
+The first public release is `v0.1.0`. The current release is `v0.2.0`.
+Semantic versioning uses `0.1.0` for the first release of software that
+runs. `0.0.1` means the program is not ready to run. While the major
+version stays 0, the configuration and the metrics can still change.
 
 A tag `vX.Y.Z` on `main` is what publishes the release. The workflow builds
 one image and the binaries are copied out of that image, so the tarball and
@@ -1233,7 +1233,7 @@ are `linux/amd64`, `linux/arm64` and `linux/s390x`, because those are the
 platforms in the Red Hat base. ppc64le and riscv64 are not in that base,
 so they are not published.
 
-The image is `ghcr.io/bulzn/gslbd` tagged `0.1.0` and `0.1`. Pin the digest.
+The image is `ghcr.io/bulzn/gslbd` tagged `0.2.0` and `0.2`. Pin the digest.
 There is no `latest` tag, because a moving tag is not a version.
 
 ## Run
