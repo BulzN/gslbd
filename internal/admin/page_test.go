@@ -151,6 +151,7 @@ func TestOverrideForm(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/backend/10.0.0.1", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("Sec-Fetch-Site", site)
+		req.Header.Set("Authorization", "Bearer test-token")
 		req.Host, req.RemoteAddr = host, remote
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -173,7 +174,7 @@ func TestOverrideForm(t *testing.T) {
 	if shell := get(h, rec.Header().Get("Location")).Body.String(); !strings.Contains(shell, "Override of 10.0.0.1 applied. It is now drain.") || !strings.Contains(shell, `src="/board?live=0&amp;page=2&amp;q=d00000"`) {
 		t.Fatalf("the board after the change:\n%s", shell)
 	}
-	if !strings.Contains(logs.String(), `msg="override set" addr=10.0.0.1 from=auto/100% to=drain/100% remote=127.0.0.1:40000`) {
+	if !strings.Contains(logs.String(), `msg="override set" who=tester addr=10.0.0.1 from=auto/100% to=drain/100% remote=127.0.0.1:40000`) {
 		t.Fatalf("not logged:\n%s", logs.String())
 	}
 

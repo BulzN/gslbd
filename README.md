@@ -126,9 +126,10 @@ withdraw a backend by itself.
 The operator can drain a backend, force it up or down, or change its
 weight, without editing the file. Those overrides survive a reload and a
 restart. The admin port is a control plane. It binds to loopback by
-default. Writes are accepted from loopback only, and only when the Host
-header is an IP address or localhost. There is no login. Anyone with a
-shell on the box can change an override. That is a remaining gap.
+default. Writes are accepted from loopback only, when the Host header is
+an IP address or localhost, and when the request presents the shared
+admin token. The override log records the operator name, not only
+`127.0.0.1`.
 
 On Linux the service prefixes can be announced through the host's BGP
 daemon while gslbd is ready, and withdrawn when the process dies. DNS
@@ -1291,12 +1292,16 @@ container uses [deploy/compose.yaml](deploy/compose.yaml). Kubernetes is
     restart clears them. An entry at weight 100 is written as a bare state
     string, the 0.1 format, so a rollback to 0.1 can read the file.
     Overrides are per process, so on several nodes set them on each one.
-    Each accepted change is logged (`override set`, with `addr`, `from`,
-    `to` and `remote`), which is the record of who steered traffic by hand.
+    Each accepted change is logged (`override set`, with `who`, `addr`,
+    `from`, `to` and `remote`), which is the record of who steered traffic
+    by hand. Set `lifecycle.admin_token`, or `GSLBD_ADMIN_TOKEN`, before
+    any write is accepted. `lifecycle.admin_name` is the `who` value.
     A write must name the server by IP address or `localhost` in `Host`,
     and requests a browser marks cross-site are refused, so a web page
     cannot use an operator's browser (or a host name rebound to
-    127.0.0.1) to change anything.
+    127.0.0.1) to change anything. `PUT /api/v1/pins` also takes
+    `was_state` and `was_weight`, and returns 409 if that override has
+    changed since the client last read it.
 - **Configuration in CUE.** see [examples/gslb.cue](examples/gslb.cue).
   Comprehensions generate a domain per service and a backend per site.
   Operators can validate without gslbd.
@@ -1414,10 +1419,13 @@ exists.
    search box keeps what the operator is typing. The Content-Security-Policy
    is `default-src 'none'` plus the page's own stylesheet and frame, so no
    script runs. Writes still have to come from loopback, with a Host that
-   is an IP address or localhost. It is deliberately small: no login (bind
-   the admin port to loopback and use an SSH tunnel), no configuration
-   editor (the file is the source of truth, reviewed like code), no query
-   log view yet. A page holds about 200 backends.
+   is an IP address or localhost, and after the operator signs in with the
+   shared admin token. Chrome DevTools may request
+   `/.well-known/appspecific/com.chrome.devtools.json` on localhost; the
+   page has no workspace, and the Content-Security-Policy blocks that
+   probe. It is deliberately small: no configuration editor (the file is
+   the source of truth, reviewed like code), no query log view yet. A page
+   holds about 200 backends.
 7. **Real-hardware capacity test** (see Capacity), with a USL fit. Native
    XDP is tested on a veth pair (`TestXDPFloodFilter`). A host whose only
    physical NIC is the SSH uplink cannot be the measurement machine. A

@@ -143,6 +143,11 @@ func startDaemonAt(t *testing.T, cfg, dnsAddr, adminAddr string, opts ...func(*e
 	for _, o := range opts {
 		o(d.cmd)
 	}
+	env := d.cmd.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	d.cmd.Env = append(env, "GSLBD_ADMIN_TOKEN="+e2eAdminToken)
 	if err := d.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -452,5 +457,8 @@ func (b *backend) yaml(extra string) string {
 const fastCheck = "checks: {web: {type: http, path: /health, interval: 100ms, timeout: 80ms, rise: 2, fall: 2}}\n"
 
 const zone = "zones: [{name: gslb.test, ns: [ns1.example.net, ns2.example.net], minimum: 60}]\n"
+
+// e2eAdminToken is the shared admin token every test daemon is started with.
+const e2eAdminToken = "e2e-admin-token"
 
 func jsonDecode(r io.Reader, v any) error { return json.NewDecoder(r).Decode(v) }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,10 +28,18 @@ func (d *daemon) pin(addr, state string) (int, string) {
 // code and the body.
 func (d *daemon) override(addr, args string, header ...string) (int, string) {
 	d.t.Helper()
-	req, err := http.NewRequest(http.MethodPut, "http://"+d.Admin+"/api/v1/pins/"+addr+"?"+args, nil)
+	wasState, wasWeight := "auto", "100"
+	if cur, ok := d.pins()[addr]; ok {
+		wasState, wasWeight = cur.State, strconv.Itoa(cur.Weight)
+	}
+	if args != "" {
+		args += "&"
+	}
+	req, err := http.NewRequest(http.MethodPut, "http://"+d.Admin+"/api/v1/pins/"+addr+"?"+args+"was_state="+wasState+"&was_weight="+wasWeight, nil)
 	if err != nil {
 		d.t.Fatal(err)
 	}
+	req.Header.Set("Authorization", "Bearer "+e2eAdminToken)
 	for i := 0; i+1 < len(header); i += 2 {
 		if header[i] == "Host" {
 			req.Host = header[i+1]
@@ -238,6 +247,31 @@ domains:
 	// The same request with a Host naming the server by address goes through.
 	if code, body := d.override(a.IP, "state=down", "Host", d.Admin); code != http.StatusOK {
 		t.Fatalf("Host %s: %d %s", d.Admin, code, body)
+	}
+	req, err := http.NewRequest(http.MethodPut, "http://"+d.Admin+"/api/v1/pins/"+a.IP+"?state=auto&was_state=down&was_weight=25", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("write without token: %d, want 401", resp.StatusCode)
+	}
+	req, err = http.NewRequest(http.MethodPut, "http://"+d.Admin+"/api/v1/pins/"+a.IP+"?state=auto&was_state=auto&was_weight=100", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+e2eAdminToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale write: %d, want 409", resp.StatusCode)
 	}
 
 	raw, err := os.ReadFile(file)

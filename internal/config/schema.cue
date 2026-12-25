@@ -95,6 +95,8 @@ import (
 		shutdown_delay?: #Duration
 		watch_interval?: #Duration
 		pins_file?:      string
+		admin_token?:    string
+		admin_name?:     string & strings.MaxRunes(64)
 	}
 	zones: [#Zone, ...#Zone]
 	checks?: [string]: #Check

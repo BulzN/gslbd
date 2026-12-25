@@ -83,7 +83,7 @@ voluntary set of practices. These are its practices for "other SLD zones".
 | 4. Authoritative and recursive service separate | Authoritative only, REFUSED outside the zones, RA=0 |
 | 5. ≥2 name servers on different subnets and sites | `gslbd -check` warns. Anycast deployment |
 | 6. Monitoring | OTLP metrics, `/healthz` through the data path, live query log |
-| Platform hardening, restrict management access | Admin binds to localhost by default. Configuration changes are refused from non-loopback clients |
+| Platform hardening, restrict management access | Admin binds to localhost by default. Writes need loopback, a Host of an IP or localhost, and the shared admin token |
 
 SSAC SAC065 recommends response rate limiting for authoritative servers.
 It is done, RRL with the GCRA from ITU-T I.371 Annex A, as in BIND. The

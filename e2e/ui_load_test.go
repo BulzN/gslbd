@@ -184,6 +184,7 @@ func TestUILoad(t *testing.T) {
 	br := newBrowser(t)
 	br.call("Performance.enable", nil, nil)
 	start := time.Now()
+	br.signIn("http://" + d.Admin)
 	br.open("http://" + d.Admin + "/?every=2")
 	br.waitFor(30*time.Second, boardReady+" && "+rowJS("10.0.4.1"))
 	firstRender := time.Since(start)

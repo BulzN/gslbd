@@ -174,6 +174,12 @@ type Lifecycle struct {
 	// restarts and upgrades. Empty: pins live in memory and a restart
 	// clears them. The directory must be writable by gslbd.
 	PinsFile string `yaml:"pins_file"`
+	// AdminToken is the shared secret a write to the admin port must
+	// present. Empty refuses every write. GSLBD_ADMIN_TOKEN overrides it.
+	AdminToken string `yaml:"admin_token"`
+	// AdminName is the identity written to the override audit log. Empty:
+	// "operator". The token itself is never logged.
+	AdminName string `yaml:"admin_name"`
 }
 
 // Health tunes the health checker as a whole.

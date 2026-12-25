@@ -52,7 +52,7 @@ func handler(tb testing.TB, s *state.Snapshot, pins *state.Pins, log *slog.Logge
 	snap.Store(s)
 	var ready atomic.Bool
 	ready.Store(true)
-	return Handler(Options{Snap: &snap, Registry: &telemetry.Registry{}, Ready: &ready, Pins: pins, Log: log})
+	return Handler(Options{Snap: &snap, Registry: &telemetry.Registry{}, Ready: &ready, Pins: pins, Log: log, Token: "test-token", Who: "tester"})
 }
 
 func get(h http.Handler, path string) *httptest.ResponseRecorder {
@@ -70,24 +70,35 @@ func TestOverrideLogged(t *testing.T) {
 	h := handler(t, snapshot(t, 2, 2, pins), pins, slog.New(slog.NewTextHandler(&logs, nil)))
 	put := func(target, host, remote string) int {
 		req := httptest.NewRequest(http.MethodPut, target, nil)
+		req.Header.Set("Authorization", "Bearer test-token")
 		req.Host, req.RemoteAddr = host, remote
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec.Code
 	}
-	if code := put("/api/v1/pins/10.0.0.1?state=drain", "127.0.0.1:9353", "127.0.0.1:40000"); code != http.StatusOK {
+	if code := put("/api/v1/pins/10.0.0.1?state=drain&was_state=auto&was_weight=100", "127.0.0.1:9353", "127.0.0.1:40000"); code != http.StatusOK {
 		t.Fatalf("drain: %d", code)
 	}
-	if code := put("/api/v1/pins/10.0.0.1?weight=50", "localhost:9353", "[::1]:40001"); code != http.StatusOK {
+	if code := put("/api/v1/pins/10.0.0.1?weight=50&was_state=drain&was_weight=100", "localhost:9353", "[::1]:40001"); code != http.StatusOK {
 		t.Fatalf("weight: %d", code)
 	}
-	if code := put("/api/v1/pins/10.0.0.2?state=down", "example.net:9353", "127.0.0.1:40002"); code != http.StatusForbidden {
+	if code := put("/api/v1/pins/10.0.0.2?state=down&was_state=auto&was_weight=100", "example.net:9353", "127.0.0.1:40002"); code != http.StatusForbidden {
 		t.Fatalf("rebinding host: %d", code)
+	}
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/pins/10.0.0.1?state=up&was_state=drain&was_weight=50", nil)
+	req.Host, req.RemoteAddr = "127.0.0.1:9353", "127.0.0.1:40003"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("write without token: %d", rec.Code)
+	}
+	if code := put("/api/v1/pins/10.0.0.1?state=up&was_state=auto&was_weight=100", "127.0.0.1:9353", "127.0.0.1:40004"); code != http.StatusConflict {
+		t.Fatalf("stale write: %d", code)
 	}
 	got := logs.String()
 	for _, want := range []string{
-		`msg="override set" addr=10.0.0.1 from=auto/100% to=drain/100% remote=127.0.0.1:40000`,
-		`msg="override set" addr=10.0.0.1 from=drain/100% to=drain/50% remote=[::1]:40001`,
+		`msg="override set" who=tester addr=10.0.0.1 from=auto/100% to=drain/100% remote=127.0.0.1:40000`,
+		`msg="override set" who=tester addr=10.0.0.1 from=drain/100% to=drain/50% remote=[::1]:40001`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("log lacks %q:\n%s", want, got)

@@ -44,6 +44,11 @@ type Options struct {
 	// Log records every override an operator sets: who changed what, from
 	// which value. nil: slog.Default().
 	Log *slog.Logger
+	// Token is the shared secret a write must present. Empty refuses every
+	// write. Who is the identity written to the audit log; empty means
+	// "operator". The token itself is never logged.
+	Token string
+	Who   string
 }
 
 // Generation is one retained configuration (Vinyl's vcl.list).
@@ -112,7 +117,7 @@ func Handler(o Options) http.Handler {
 		writeJSON(w, o.Generations())
 	})
 	mux.HandleFunc("POST /api/v1/config/use", func(w http.ResponseWriter, r *http.Request) {
-		if !writable(w, r) {
+		if !o.writable(w, r) {
 			return
 		}
 		id, err := strconv.ParseUint(r.URL.Query().Get("generation"), 10, 64)
@@ -129,13 +134,15 @@ func Handler(o Options) http.Handler {
 	// Operator overrides of a backend address, in every domain that lists
 	// it (HAProxy's "set server state" and "set weight", gdnsd's
 	// admin_state): PUT /api/v1/pins/<address>?state=auto|up|drain|down
-	// &weight=<percent of the configured weight>. A parameter left out keeps
-	// its value. The answer is every override in place.
+	// &weight=<percent of the configured weight>. was_state and was_weight
+	// are the values the client last saw; if either field being changed no
+	// longer holds that value, the write is refused. A parameter left out
+	// keeps its value. The answer is every override in place.
 	mux.HandleFunc("GET /api/v1/pins", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, o.Pins.List())
 	})
 	mux.HandleFunc("PUT /api/v1/pins/{addr}", func(w http.ResponseWriter, r *http.Request) {
-		if !writable(w, r) {
+		if !o.writable(w, r) {
 			return
 		}
 		a, err := netip.ParseAddr(r.PathValue("addr"))
@@ -162,7 +169,17 @@ func Handler(o Options) http.Handler {
 			http.Error(w, "no domain lists "+a.String(), http.StatusNotFound)
 			return
 		}
+		if !args.Has("was_state") || !args.Has("was_weight") {
+			http.Error(w, "give was_state and was_weight, the override as last read", http.StatusBadRequest)
+			return
+		}
+		was, okWas := formOverride(args.Get("was_state"), args.Get("was_weight"))
+		if !okWas {
+			http.Error(w, "was_state: auto, up, drain or down; was_weight: 0 to "+strconv.Itoa(state.MaxWeightPercent), http.StatusBadRequest)
+			return
+		}
 		var c change
+		c.was = &was
 		if args.Has("state") {
 			c.state = &pin
 		}
@@ -170,8 +187,13 @@ func Handler(o Options) http.Handler {
 			w32 := uint32(pct)
 			c.weight = &w32
 		}
-		if _, _, _, err := o.apply(a, c, r.RemoteAddr); err != nil {
+		_, _, conflict, err := o.apply(a, c, r.RemoteAddr, o.who(r))
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if conflict {
+			http.Error(w, "override changed since it was read", http.StatusConflict)
 			return
 		}
 		writeJSON(w, o.Pins.List())
@@ -232,14 +254,20 @@ func Handler(o Options) http.Handler {
 	return http.NewCrossOriginProtection().Handler(mux)
 }
 
-// writable admits a request that changes state, or answers 403. It must come
-// from loopback (ICANN KINDNS platform hardening: restrict management access)
-// and name this server by an IP address or "localhost": a page whose host
-// name an attacker re-points at 127.0.0.1 (DNS rebinding) is same-origin to
-// the browser, so the cross-origin check alone would let it through.
-func writable(w http.ResponseWriter, r *http.Request) bool {
+// writable admits a request that changes state, or answers 401 or 403. It
+// must come from loopback (ICANN KINDNS platform hardening: restrict
+// management access), name this server by an IP address or "localhost",
+// and present the shared admin token. A page whose host name an attacker
+// re-points at 127.0.0.1 (DNS rebinding) is same-origin to the browser, so
+// the cross-origin check alone would let it through.
+func (o *Options) writable(w http.ResponseWriter, r *http.Request) bool {
 	if msg := refusal(r); msg != "" {
 		http.Error(w, msg, http.StatusForbidden)
+		return false
+	}
+	if o.who(r) == "" {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="gslbd"`)
+		http.Error(w, "admin token required", http.StatusUnauthorized)
 		return false
 	}
 	return true
@@ -274,7 +302,7 @@ type change struct {
 // was and the write are one step, and logs it: the audit trail of who
 // steered traffic by hand. conflict: a field to change no longer holds the
 // value in was, and nothing was written.
-func (o *Options) apply(a netip.Addr, c change, remote string) (before, after state.Override, conflict bool, err error) {
+func (o *Options) apply(a netip.Addr, c change, remote, who string) (before, after state.Override, conflict bool, err error) {
 	err = o.Pins.Update(a, func(v state.Override) state.Override {
 		before, after = v, v
 		if c.was != nil && (c.state != nil && v.State != c.was.State || c.weight != nil && v.Weight != c.was.Weight) {
@@ -290,7 +318,7 @@ func (o *Options) apply(a netip.Addr, c change, remote string) (before, after st
 		return after
 	})
 	if err == nil && !conflict && after != before {
-		o.Log.Info("override set", "addr", a, "from", overrideText(before), "to", overrideText(after), "remote", remote)
+		o.Log.Info("override set", "who", who, "addr", a, "from", overrideText(before), "to", overrideText(after), "remote", remote)
 	}
 	return before, after, conflict, err
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"fmt"
@@ -47,7 +48,9 @@ var (
 // pagePolicy allows the page's own stylesheet, frame and form, and nothing
 // else: default-src 'none' leaves no source for scripts, so none runs, inline
 // or not. frame-ancestors 'self' lets the shell frame the board and no other
-// site frame either (clickjacking).
+// site frame either (clickjacking). Chrome DevTools may probe
+// /.well-known/appspecific/com.chrome.devtools.json on localhost; that
+// request is not part of this page, and the policy blocks it.
 const pagePolicy = "default-src 'none'; style-src 'self'; img-src 'self'; frame-src 'self'; " +
 	"form-action 'self'; frame-ancestors 'self'; base-uri 'none'"
 
@@ -419,6 +422,8 @@ func servePage(mux *http.ServeMux, o *Options) {
 	mux.HandleFunc("GET /board", p.board)
 	mux.HandleFunc("GET /backend/{addr}", p.backend)
 	mux.HandleFunc("POST /backend/{addr}", p.backendSet)
+	mux.HandleFunc("GET /login", p.login)
+	mux.HandleFunc("POST /login", p.loginSet)
 	mux.HandleFunc("GET /page.css", func(w http.ResponseWriter, r *http.Request) {
 		pageHeaders(w)
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
@@ -616,6 +621,11 @@ func (p *pages) backendSet(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusForbidden, cur, cur, "Not applied: "+msg+".")
 		return
 	}
+	who := p.o.who(r)
+	if who == "" {
+		fail(http.StatusUnauthorized, cur, cur, "Not applied: sign in with the admin token first.")
+		return
+	}
 	if !p.o.Snap.Load().HasBackend(a) {
 		fail(http.StatusNotFound, cur, cur, "Not applied: no domain lists this address any more.")
 		return
@@ -645,7 +655,7 @@ func (p *pages) backendSet(w http.ResponseWriter, r *http.Request) {
 		c.weight = &w32
 	}
 	if c.state != nil || c.weight != nil {
-		before, _, conflict, err := p.o.apply(a, c, r.RemoteAddr)
+		before, _, conflict, err := p.o.apply(a, c, r.RemoteAddr, who)
 		switch {
 		case conflict:
 			fail(http.StatusConflict, chosen, before, fmt.Sprintf(
@@ -662,6 +672,33 @@ func (p *pages) backendSet(w http.ResponseWriter, r *http.Request) {
 	// server; only its query comes from the form, encoded.
 	http.Redirect(w, r, "/?"+back.Encode(), http.StatusSeeOther) //nolint:gosec // G710: fixed path, see above
 
+}
+
+func (p *pages) login(w http.ResponseWriter, r *http.Request) {
+	pageHeaders(w)
+	render(w, r, http.StatusOK, "login", struct{ CSS, Error string }{CSS: cssURL})
+}
+
+// loginSet checks the token and sets the cookie a later form post needs.
+// The token is not written to the log.
+func (p *pages) loginSet(w http.ResponseWriter, r *http.Request) {
+	pageHeaders(w)
+	if msg := refusal(r); msg != "" {
+		render(w, r, http.StatusForbidden, "login", struct{ CSS, Error string }{CSS: cssURL, Error: "Not signed in: " + msg + "."})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "form: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	token := r.PostForm.Get("token")
+	if p.o.Token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(p.o.Token)) != 1 {
+		render(w, r, http.StatusUnauthorized, "login", struct{ CSS, Error string }{CSS: cssURL, Error: "Not signed in: the token is wrong."})
+		return
+	}
+	p.o.setAdminCookie(w, token)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func formOverride(st, weight string) (state.Override, bool) {

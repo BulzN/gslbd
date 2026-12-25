@@ -24,6 +24,8 @@ data:
     lifecycle:
       shutdown_delay: 5s    # endpoints drain while /readyz fails
       watch_interval: 10s   # ConfigMap updates apply without a restart
+      # Writes need lifecycle.admin_token or GSLBD_ADMIN_TOKEN. Do not put
+      # the token in this ConfigMap.
     rate_limit:
       responses_per_second: 20
     zones:

@@ -183,6 +183,14 @@ func (b *browser) open(url string) {
 	b.waitFor(10*time.Second, `document.readyState === "complete"`)
 }
 
+// signIn posts the shared admin token so later form writes carry the cookie.
+func (b *browser) signIn(base string) {
+	b.t.Helper()
+	b.open(base + "/login")
+	b.eval(`document.querySelector("#token").value = ` + fmt.Sprintf("%q", e2eAdminToken) + `; document.querySelector("form.override button").click()`)
+	b.waitFor(5*time.Second, `location.pathname === "/"`)
+}
+
 // noCSPViolations fails the test if the page met a blocked load.
 func (b *browser) noCSPViolations() {
 	b.t.Helper()
@@ -254,6 +262,7 @@ func TestUI(t *testing.T) {
 	base := "http://" + d.Admin
 
 	br := newBrowser(t)
+	br.signIn(base)
 	br.open(base + "/?every=2")
 	br.waitFor(10*time.Second, boardReady+" && "+rowJS("127.0.0.81")+" && "+rowJS("127.0.0.83"))
 	for _, want := range []string{"app.gslb.test", "static.gslb.test", "Backends in rotation"} {

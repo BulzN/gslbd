@@ -87,7 +87,12 @@ func TestConfigGenerations(t *testing.T) {
 	}
 
 	start := time.Now()
-	resp, err := http.Post("http://"+d.Admin+"/api/v1/config/use?generation="+fmt.Sprint(gens[0].ID), "", nil)
+	req, err := http.NewRequest(http.MethodPost, "http://"+d.Admin+"/api/v1/config/use?generation="+fmt.Sprint(gens[0].ID), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+e2eAdminToken)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("use: %v %v", err, resp)
 	}
@@ -99,7 +104,9 @@ func TestConfigGenerations(t *testing.T) {
 	if g := d.status().Generation; g != gens[0].ID {
 		t.Fatalf("active generation %d, want %d", g, gens[0].ID)
 	}
-	resp, _ = http.Post("http://"+d.Admin+"/api/v1/config/use?generation=99", "", nil)
+	req, _ = http.NewRequest(http.MethodPost, "http://"+d.Admin+"/api/v1/config/use?generation=99", nil)
+	req.Header.Set("Authorization", "Bearer "+e2eAdminToken)
+	resp, _ = http.DefaultClient.Do(req)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("unknown generation: %d", resp.StatusCode)
 	}

@@ -1,0 +1,23 @@
+{{define "login"}}<!doctype html>
+<html lang="en">
+<head>
+{{template "head" .}}
+<title>{{if .Error}}Not signed in: {{end}}gslbd</title>
+</head>
+<body class="detail">
+<main>
+<p><a href="/">Back to all domains</a></p>
+<h1>Sign in</h1>
+{{with .Error}}<p class="alert" role="alert">{{.}}</p>{{end}}
+<p>Writes need the shared admin token. The token is kept in a cookie on this browser.</p>
+<form class="override" method="post" action="/login">
+  <label for="token">Admin token</label>
+  <input id="token" name="token" type="password" autocomplete="current-password" required>
+  <div class="actions">
+    <button type="submit">Sign in</button>
+  </div>
+</form>
+</main>
+</body>
+</html>
+{{end}}

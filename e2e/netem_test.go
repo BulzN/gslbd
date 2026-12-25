@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,10 +72,12 @@ func exchangeRetry(addr string, tries int, timeout time.Duration) (*dns.Msg, err
 }
 
 // TestChaosNetemLossyNetwork: 10% loss, 30 ms +-15 ms delay, 5% reordering
-// and 2% duplication on every packet, probes included, for 5 s. A resolver
-// with 4 tries succeeds >= 99% of the time; every answer is a configured
-// address; no goroutines leak; once the network heals, every backend is up
-// within rise x interval.
+// and 2% duplication on every packet, probes included. Eight resolvers,
+// each with 4 tries, succeed >= 99% of the time over at least 200 queries;
+// every answer is a configured address; no goroutines leak; once the
+// network heals, every backend is up within rise x interval. One sequential
+// client finished about 37 queries in 5 s, so a single timeout failed a
+// 0.99 gate.
 func TestChaosNetemLossyNetwork(t *testing.T) {
 	var ys []string
 	allowed := map[string]bool{}
@@ -87,25 +91,37 @@ func TestChaosNetemLossyNetwork(t *testing.T) {
 	goroutines := d.metric("go_goroutine_count")
 
 	netem(t, "loss", "10%", "delay", "30ms", "15ms", "reorder", "5%", "50%", "duplicate", "2%")
-	ok, fail, wrong := 0, 0, 0
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		r, err := exchangeRetry(d.DNS, 4, 400*time.Millisecond)
-		switch {
-		case err != nil:
-			fail++
-		case len(r.Answer) != 1 || !allowed[addrs(r)[0]]:
-			wrong++
-		default:
-			ok++
-		}
+	var ok, fail, wrong atomic.Int64
+	var wg sync.WaitGroup
+	deadline := time.Now().Add(8 * time.Second)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for time.Now().Before(deadline) {
+				r, err := exchangeRetry(d.DNS, 4, 400*time.Millisecond)
+				switch {
+				case err != nil:
+					fail.Add(1)
+				case len(r.Answer) != 1 || !allowed[addrs(r)[0]]:
+					wrong.Add(1)
+				default:
+					ok.Add(1)
+				}
+			}
+		}()
 	}
+	wg.Wait()
 	netemOff()
-	t.Logf("lossy network: %d answered, %d failed after 4 tries, %d wrong", ok, fail, wrong)
-	if wrong != 0 {
-		t.Fatalf("%d wrong answers", wrong)
+	nOK, nFail, nWrong := ok.Load(), fail.Load(), wrong.Load()
+	t.Logf("lossy network: %d answered, %d failed after 4 tries, %d wrong", nOK, nFail, nWrong)
+	if nWrong != 0 {
+		t.Fatalf("%d wrong answers", nWrong)
 	}
-	if rate := float64(ok) / float64(ok+fail); rate < 0.99 {
+	if nOK+nFail < 200 {
+		t.Fatalf("only %d queries, want at least 200", nOK+nFail)
+	}
+	if rate := float64(nOK) / float64(nOK+nFail); rate < 0.99 {
 		t.Fatalf("success %.3f with 4 tries, want >= 0.99", rate)
 	}
 	eventually(t, 5*time.Second, "all backends up after healing", func() error {

@@ -66,6 +66,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if t := os.Getenv("GSLBD_ADMIN_TOKEN"); t != "" {
+		cfg.Lifecycle.AdminToken = t
+	}
 	if *kg.zone != "" {
 		return keygen(kg, cfg)
 	}
@@ -216,6 +219,7 @@ func run() error {
 		Handler: admin.Handler(admin.Options{
 			Snap: &d.snap, Registry: reg, Ready: &isReady, Live: dnsSelfCheck(dns, cfg),
 			Generations: d.generations, Use: d.use, QueryLog: dns.QueryLog(), Pins: pins, Log: log,
+			Token: cfg.Lifecycle.AdminToken, Who: cfg.Lifecycle.AdminName,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
