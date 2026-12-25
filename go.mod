@@ -3,7 +3,7 @@ module github.com/BulzN/gslbd
 go 1.27
 
 require (
-	cuelang.org/go v0.18.0
+	cuelang.org/go v0.18.1
 	github.com/cilium/ebpf v0.22.0
 	github.com/maxmind/mmdbwriter v1.2.0
 	github.com/miekg/dns v1.1.74
