@@ -32,12 +32,17 @@ func main() {
 	switch *mode {
 	case "flood":
 		q := query(*name, nil)
-		tick := time.NewTicker(time.Second / time.Duration(*rate))
+		// Each tick sends what is due by now. One packet per tick falls short
+		// of the rate, because an idle Linux host wakes a sleeper about once
+		// per millisecond, however short the tick.
+		tick := time.NewTicker(time.Millisecond)
 		defer tick.Stop()
 		sent := 0
-		for end := time.Now().Add(*dur); time.Now().Before(end); sent++ {
+		for start := time.Now(); time.Since(start) < *dur; {
 			<-tick.C
-			_, _ = c.Write(q)
+			for due := int(min(time.Since(start), *dur).Seconds() * float64(*rate)); sent < due; sent++ {
+				_, _ = c.Write(q)
+			}
 		}
 		fmt.Printf("flood: sent %d\n", sent)
 	case "plain", "cookie":
