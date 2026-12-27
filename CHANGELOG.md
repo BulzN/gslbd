@@ -4,6 +4,33 @@ What each release changes for a person who runs it. Security changes come first
 and say who is affected. A release cannot be built without its section here
 (`scripts/changes.sh`), and the section becomes the release notes.
 
+## Unreleased
+
+### Fixed
+
+- **An upgrade with `xdp` on lost queries.** `SIGUSR2` took the XDP program off the interface
+  before the new process attached its own, and a driver then throws away what is in its queues. On
+  a network card of AWS that was all traffic for 53 ms. The new process now replaces the program in place. The
+  upgrade *from* 0.4.0 or older still has the gap, because the old process causes it.
+
+### Added
+
+- `xdp.bypass`: queries go to gslbd around the kernel's network stack (AF_XDP), and so do the answers. On a network
+  card it doubles the rate of a core, and with a zero-copy driver it gives four times as much. It is off by
+  default. The firewall of the host and `tcpdump` do not see these queries. Read
+  [docs/xdp.md](https://github.com/BulzN/gslbd/blob/main/docs/xdp.md#10-the-bypass) first.
+- `receive_ring` as a reason in `gslb_dns_dropped_total`.
+
+### Measured
+
+- 0.4.0 on a network card, for the first time: 10% to 59% faster than 0.3.0 on 1 to 8 cores, level with gdnsd on
+  1 to 4 and 10% faster on 8
+  ([docs/measurements.md](https://github.com/BulzN/gslbd/blob/main/docs/measurements.md#4-v040-and-the-bypass-on-a-network-card)).
+
+### Before going back to 0.4.0
+
+With `xdp` on, stop this version and start the old one. A `SIGUSR2` with the old binary fails, and this one goes on.
+
 ## 0.4.0 (2026-12-27)
 
 ### Security

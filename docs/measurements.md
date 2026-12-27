@@ -1,19 +1,19 @@
 # Measurements over a real network
 
 What gslbd was measured at outside one machine, how, and what the numbers do
-not show. Sections 1 to 5 were run on AWS in December 2026. The code is v0.3.0
-with the signature cache fix of section 3, unless a table says otherwise. Section
-6 and the end of section 3 are v0.4.0 on one machine, without a network. **v0.4.0 has
-not been measured on a network card.**
+not show. All of it was run in December 2026, on AWS unless a section says otherwise.
+Sections 1 to 3 are about v0.3.0 and the code just after it, section 4 about v0.3.0, v0.4.0
+and the code after it with the bypass.
 
 | Question | Answer |
 |---|---|
 | Does failover take as long as `-check` says? | Yes for a dead backend. Recovery took longer than it said, which is now corrected (section 1) |
 | Does a healthy backend go down as often as the model says? | Yes, within its error of 5% (section 2) |
 | Can one client slow the server down for all? | Yes, in a signed zone with `affinity: client` and several answers, up to v0.3.0. Fixed, and newer code also puts everybody else first (section 3) |
-| Is it as fast as other DNS servers? | v0.3.0 is faster than Knot DNS, slower than gdnsd, level with NSD on plain answers and slower on signed ones (section 4) |
-| Does it scale with cores? | v0.3.0 does up to 5 cores. From 6 on the 8 queues of the NIC are the limit, and NSD passes it (section 5) |
-| Is v0.4.0 faster than v0.3.0? | On loopback, yes, by 12% to 44%. Not measured on a NIC (section 6) |
+| Is it as fast as other DNS servers? | v0.4.0 is level with gdnsd on 1 to 4 cores and 10% faster on 8. It is faster than Knot DNS and NSD, except for signed denials, where NSD is faster (section 4) |
+| Does going around the kernel's network stack help? | It doubles the rate of a core, and with zero-copy it gives four times as much. Latency hardly changes (section 4) |
+| Does it scale with cores? | v0.4.0 does 7.1 times as much on 8 cores as on one. The bypass is limited by the 8 queues that the card gives it (section 4) |
+| Is v0.4.0 faster than v0.3.0? | Yes, by 10% to 59% on a network card and 12% to 44% on loopback (sections 4 and 5) |
 
 ## 1. Time to fail over
 
@@ -154,97 +154,132 @@ starts, and then keeping them apart is enough (Perséphone, SOSP 2021).
 `TestSigningWaits` stops the server, sends 300 queries that need signatures and then
 an ordinary one. It is answered after 4 signatures. In one line it was after all 300.
 
-## 4. Against gdnsd, Knot DNS and NSD
+## 4. v0.4.0 and the bypass on a network card
 
-The packages of Ubuntu 24.04 (gdnsd 3.8.2, Knot DNS 3.3.4, NSD 4.8.0) and gslbd
-on the same `c6in.4xlarge` (Xeon 8375C, `ena`, kernel 7.0), with the rest of its
-cores taken offline. All four served the same 1,000 names over ordinary sockets,
-with one thread for each CPU, no rate limit and minimal answers. Knot and NSD
-had the zone signed in advance with the same key. gdnsd cannot sign. gdnsd and
-gslbd are the two that choose an address by weight and health.
+### 4.1 Setup
 
-Four `c7a.2xlarge` in the same placement group ran dnsperf. Ten rounds of 3 s
-runs, every pair of server and question once in each round, in a new random
-order. Queries per second, the ratio to gslbd, and the 95% interval of the
-ratio. No query was lost.
+- **Server:** `c6in.4xlarge` (Xeon 8375C, 8 cores, 16 threads), `ena` with 16 queues, Linux 7.0, MTU 1500.
+- **Clients:** four `m7i.2xlarge` in the same placement group with dnsperf, 8 threads and 64 sockets each.
+- **Servers:** gdnsd 3.8.2, Knot DNS 3.3.4 and NSD 4.8.0 from Ubuntu 24.04, gslbd v0.3.0 and v0.4.0 built from their
+  tags, and the code after v0.4.0 with `xdp.bypass`. The same 1,000 names, one thread for each CPU, no rate limit,
+  minimal answers, 4 MB of socket buffer. Knot DNS and NSD had the zone signed in advance with the same key.
+- **Cores:** all others are offline. Each CPU has one receive queue, and takes its interrupts. With XDP, `ena` gives at most 8.
+- **Runs:** 3 s each, three rounds, all combinations in a new random order each time, one server at a time.
+  1,000 queries open on each client. CPU time is that of the whole host.
 
-| 1 core | gslbd | gdnsd | Knot DNS | NSD |
+An earlier campaign compared v0.3.0 with the same servers on a card with 8 queues. This one replaces it. Its tables are in
+[the v0.4.0 version of this file](https://github.com/BulzN/gslbd/blob/v0.4.0/docs/measurements.md).
+
+### 4.2 One to eight cores
+
+Thousands of answers per second for A records, and the standard deviation.
+
+| | 1 core | 2 cores | 4 cores | 8 cores |
 |---|---|---|---|---|
-| A record | 267K | 304K (1.14x ± 0.01) | 239K (0.89x ± 0.01) | 271K (1.01x ± 0.01) |
-| Missing name | 267K | 287K (1.08x ± 0.01) | 222K (0.83x ± 0.01) | 258K (0.97x ± 0.01) |
-| One of 3 by weight | 264K | 289K (1.09x ± 0.02) | - | - |
-| A record, signed | 243K | - | 214K (0.88x ± 0.01) | 257K (1.06x ± 0.01) |
-| Missing name, signed | 202K | - | 177K (0.87x ± 0.00) | 237K (1.17x ± 0.01) |
+| gslbd, bypass | 854 ± 0.4% | 1,559 ± 1.9% | 2,771 ± 8.3% | 3,847 ± 0.9% |
+| gslbd, bypass, interrupts on the second threads | | | 2,659 ± 1.8% | 4,670 ± 3.7% |
+| Knot DNS, XDP | 697 ± 0.4% | 1,323 ± 1.5% | 2,302 ± 0.9% | 3,816 ± 5.5% |
+| gslbd v0.4.0 | 408 ± 0.1% | 773 ± 0.5% | 1,481 ± 1.0% | 2,893 ± 0.3% |
+| gslbd v0.4.0, XDP filter | 401 ± 0.4% | | 1,442 ± 1.9% | |
+| gdnsd | 417 ± 3.7% | 770 ± 2.3% | 1,422 ± 2.0% | 2,624 ± 2.9% |
+| gslbd, busy polling | 391 ± 0.2% | | 1,391 ± 0.6% | |
+| NSD | 377 ± 0.3% | 682 ± 2.6% | 1,248 ± 2.5% | 2,222 ± 3.8% |
+| gslbd v0.3.0 | 371 ± 0.5% | 672 ± 0.7% | 1,268 ± 1.9% | 1,820 ± 1.4% |
+| Knot DNS | 337 ± 0.3% | 617 ± 1.7% | 1,125 ± 0.7% | 2,050 ± 3.1% |
 
-| 4 cores | gslbd | gdnsd | Knot DNS | NSD |
-|---|---|---|---|---|
-| A record | 1239K | 1409K (1.14x ± 0.03) | 1148K (0.93x ± 0.02) | 1233K (0.99x ± 0.02) |
-| Missing name | 1241K | 1354K (1.09x ± 0.02) | 1080K (0.87x ± 0.02) | 1188K (0.96x ± 0.02) |
-| One of 3 by weight | 1228K | 1361K (1.11x ± 0.02) | - | - |
-| A record, signed | 1146K | - | 1033K (0.90x ± 0.02) | 1182K (1.03x ± 0.02) |
-| Missing name, signed | 948K | - | 845K (0.89x ± 0.02) | 1081K (1.14x ± 0.03) |
+CPU time for one answer, in ns:
 
-- **gdnsd is faster than gslbd** by 8% to 14%, on every question it can answer.
-- **gslbd is faster than Knot DNS** by 8% to 20%.
-- **NSD and gslbd are level on a plain A record.** gslbd is 3% to 5% faster on
-  a plain missing name. NSD is 3% to 6% faster on a signed address and 14% to
-  17% faster on a signed missing name.
-- Signed answers have the same size in all three, except for missing names,
-  where gslbd's are 11 bytes longer.
-
-Latency on one core, with `scripts/dnsload` at a fixed rate, from the moment each
-query was due. Medians of six runs of 3 s.
-
-| Load | | gslbd | gdnsd | Knot DNS | NSD |
+| | 1 core | 2 cores | 4 cores | 8 cores | CPUs busy, of 16 |
 |---|---|---|---|---|---|
-| Half of what each can do | median | 118 µs | 106 µs | 113 µs | 110 µs |
-| | 99% | 352 µs | 250 µs | 375 µs | 272 µs |
-| 190,000/s for all | median | 133 µs | 111 µs | 138 µs | 118 µs |
-| | 99% | 6.1 ms | 2.2 ms | 11.3 ms | 5.4 ms |
+| gslbd, bypass | 2,352 | 2,552 | 2,809 | 1,939 | 7.5 |
+| gslbd, bypass, interrupts on the second threads | | | 2,955 | 1,552 | 7.2 |
+| Knot DNS, XDP | 2,881 | 3,025 | 3,307 | 1,975 | 7.5 |
+| gslbd v0.4.0 | 4,932 | 5,207 | 5,423 | 5,553 | 16 |
+| gdnsd | 4,767 | 5,189 | 5,584 | 5,874 | 15.4 |
+| NSD | 5,328 | 5,862 | 6,364 | 6,914 | 15.4 |
+| gslbd v0.3.0 | 5,409 | 5,658 | 5,981 | 8,331 | 15.2 |
+| Knot DNS | 5,973 | 6,473 | 7,047 | 7,527 | 15.4 |
 
-At 190,000/s, 62% to 80% of what one core can do, the 99% of one run and the
-next differed by up to 8 times (3.3 to 27 ms for gslbd). The kernel spreads the
-sockets of the clients over the two threads by a hash, unevenly, and the fuller
-thread queues. These runs do not rank the servers. They say to keep
-a node at half its capacity.
+- **Ratio to gdnsd,** with the 95% interval: v0.4.0 0.98 [0.89, 1.07], 1.00 [0.95, 1.06], 1.04 [0.98, 1.10] and 1.10 [1.02, 1.19] on
+  1, 2, 4 and 8 cores. Only the last one is beyond the noise of three runs.
+- **v0.3.0 did not scale past 4 cores, v0.4.0 does.** What changed is that the CPU that receives a packet answers it.
+- **On 8 cores a server with XDP has 8 queues for 16 threads,** and half of them have nothing to do. If they take the interrupts, the rate rises by
+  21%. More than about 4.8 million per second the clients have not been able to send in any run.
+- **Queries were lost where the ring was full.** With 4,000 queries open on the two queues of one core, the bypass lost 0.15% and Knot DNS with XDP
+  0.2%, because each ring holds 2,048. gslbd counts them as `receive_ring`. gdnsd, Knot DNS and NSD lost some at one core too. v0.4.0 lost none anywhere.
+- No AWS allowance was exceeded.
 
-## 5. One to eight cores
+### 4.3 Kinds of questions
 
-The same hosts, A records, each core with its two threads. gslbd ran 10 times at
-each point and the others 4 times, half of them in a second pass, with the
-number of cores in random order. Thousands of queries per second.
+One core, 500 queries open on each client, three rounds in a campaign of its own. Thousands of answers per second, with a standard deviation below 3%.
 
-| Cores | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
-|---|---|---|---|---|---|---|---|---|
-| gslbd | 267 | 572 | 907 | 1,229 | 1,535 | 1,735 | 1,836 | 1,715 |
-| for each core | 267 | 286 | 302 | 307 | 307 | 289 | 262 | 214 |
-| gdnsd | 302 | 681 | 999 | 1,397 | 1,630 | 1,788 | 1,979 | 2,125 |
-| Knot DNS | 240 | 539 | 832 | 1,090 | 1,315 | 1,493 | 1,658 | 1,745 |
-| NSD | 269 | 586 | 856 | 1,241 | 1,394 | 1,555 | 1,731 | 1,923 |
+| | A record | Missing name | One of 3 by weight | Signed A | Signed denial |
+|---|---|---|---|---|---|
+| gslbd, bypass | 845 | 843 | 830 | 677 | 443 |
+| Knot DNS, XDP | 704 | 601 | | 567 | 384 |
+| gdnsd | 427 | 402 | 404 | | |
+| gslbd v0.4.0 | 409 | 408 | 406 | 367 | 295 |
+| NSD | 379 | 358 | | 358 | 326 |
+| Knot DNS | 338 | 313 | | 299 | 237 |
 
-The standard deviation of the runs was 0.6% to 1.9% for gslbd, except 4.2% at 7
-cores, and up to 6.5% for the others.
+gdnsd cannot sign, and Knot DNS and NSD do not choose by weight.
 
-- **Up to 5 cores it scales at least linearly.** A single core does less than its
-  share, for all four servers. The likely reason is that everything else on the
-  host shares that core. It was not looked into.
-- **From 6 cores on, the CPUs that take the NIC's interrupts are the limit.**
-  This `ena` has 8 queues and not more. At 8 cores the 8 CPUs that take the
-  interrupts are 95% to 100% busy and their 8 siblings 66% to 74%. No AWS
-  allowance was exceeded.
-- **At 8 cores gslbd is behind gdnsd and NSD,** level with Knot DNS, and no faster
-  than on 7. After another restart it did 1,850, probably because the kernel spread
-  the clients differently over the workers. With each sibling taking over a part
-  of the kernel's work (RPS) it did 1,910, and with all CPUs doing so 1,720.
-- The Universal Scalability Law does not describe this. Fitted to these points it
-  misses them by 9% on average, because the limit is a queue and not contention.
-  So nothing here says what 64 cores do.
+### 4.4 Latency
 
-What would help is to have the CPU that received a packet also answer it. That is
-now built (section 6). At 8 cores 16% of the CPU was idle, so it can gain at most
-about 1.2x there.
+Four cores, dnsperf at a fixed rate, three runs of 3 s, medians of the percentiles in µs.
 
-## 6. v0.4.0 against v0.3.0, on loopback
+| Rate | | 50% | 90% | 99% | 99.9% | CPU per answer |
+|---|---|---|---|---|---|---|
+| 100,000/s | gslbd, bypass | 69 | 99 | 139 | 187 | 11.5 µs |
+| | gslbd, bypass, polls 50 µs before sleeping | 67 | 99 | 139 | 191 | 34.1 µs |
+| | Knot DNS, XDP | 73 | 101 | 147 | 219 | 12.0 µs |
+| | gslbd v0.4.0 | 73 | 103 | 127 | 155 | 14.6 µs |
+| | gdnsd | 75 | 105 | 135 | 151 | 14.9 µs |
+| 500,000/s | gslbd, bypass | 109 | 151 | 367 | 2,943 | 5.2 µs |
+| | gslbd, bypass, polls 50 µs before sleeping | 107 | 151 | 235 | 2,879 | 10.0 µs |
+| | Knot DNS, XDP | 111 | 155 | 495 | 3,071 | 5.3 µs |
+| | gslbd v0.4.0 | 115 | 155 | 351 | 3,007 | 7.7 µs |
+| | gdnsd | 119 | 159 | 527 | 3,007 | 8.8 µs |
+| 1,000,000/s | gslbd, bypass | 117 | 251 | 2,623 | 3,519 | 3.9 µs |
+| | gslbd, bypass, polls 50 µs before sleeping | 117 | 303 | 2,687 | 3,519 | 5.6 µs |
+| | Knot DNS, XDP | 123 | 251 | 2,687 | 3,519 | 4.3 µs |
+| | gslbd v0.4.0 | 135 | 327 | 2,687 | 3,583 | 6.4 µs |
+| | gdnsd | 135 | 607 | 3,071 | 4,991 | 6.6 µs |
+
+The 3 ms at the end of the distribution are in all of them from 500,000/s on. They are the bursts of the clients and say nothing about a server.
+
+### 4.5 Zero-copy
+
+The `ena` driver of Linux 7.0 copies each packet for AF_XDP. Amazon publishes a driver (3.0.0 was used) that lets the card write into the shared memory. The same hosts
+with that driver, three rounds:
+
+| | 1 core | 4 cores | 8 cores | CPU per answer, 1 core | CPUs busy on 8 cores |
+|---|---|---|---|---|---|
+| gslbd, bypass | 1,632 ± 0.3% | 4,846 ± 1.4% | 4,802 ± 0.9% | 1,231 ns | 5.2 of 16 |
+| gslbd, bypass, interrupts on the second threads | | | 4,858 ± 1.2% | | 5.0 of 16 |
+| Knot DNS, XDP | 841 ± 0.8% | 2,900 ± 2.9% | 4,646 ± 1.9% | 2,390 ns | 7.0 of 16 |
+| gslbd v0.4.0 | 408 ± 0.5% | 1,466 ± 1.0% | 2,872 ± 0.5% | 4,928 ns | 16 of 16 |
+| gdnsd | 426 ± 0.3% | 1,392 ± 3.4% | 2,622 ± 5.9% | 4,716 ns | 15.3 of 16 |
+
+The clients are the limit at 4.8 million. Latency at 500,000/s: median 97 µs, 90% 135 µs. At 1,000,000/s: 99 µs and 287 µs.
+
+### 4.6 Upgrades under load
+
+200,000 queries per second on 4 cores, five `SIGUSR2` upgrades in 14 s.
+
+| | Queries lost in five upgrades | |
+|---|---|---|
+| Without XDP | 0 of 2.8 million | |
+| XDP filter, as in v0.4.0 | 52,964 | 53 ms of all traffic for each upgrade |
+| Bypass, before the change below | 53,536 | |
+| XDP filter, the program is passed on | 0, 0 and 14,573 | |
+| Bypass, the program is passed on | 0 | |
+| XDP filter, passed on, Amazon's driver | 0 | |
+| Bypass with zero-copy, passed on, Amazon's driver | 99,573, 4% | The driver restarts all queues for each AF_XDP socket |
+
+The 14,573 were lost in one gap of 73 ms, in the first run after the driver had been loaded again. It did not come back in two more runs. Its cause is not known.
+
+## 5. v0.4.0 against v0.3.0, on loopback
 
 Since v0.4.0 gslbd waits for packets in its own threads, one pinned to each CPU. A
 small BPF program gives each packet to the thread of the CPU that received it, and
@@ -279,22 +314,19 @@ of queries per second, with 4,000 queries waiting at any time and with 256.
 **It does not rank different servers.** gdnsd 3.8.2 ran next to them. With 4,000 waiting
 it lost almost that many in every run, because its socket buffers are small, and
 a lost query keeps its place for a second. That measures the buffer and not the
-server. With 256 waiting it lost 0.01% at most, and v0.3.0 was between 11% slower and 18%
-faster than gdnsd, where on a NIC it was 7% to 12% slower every time. So section 4 is
-the only comparison with other servers, and it is about v0.3.0.
+server. Section 4 is the comparison.
 
-## 7. Not shown
+## 6. Not shown
 
 - **A flood.** AWS forbids them, even at one's own hosts. Every load here waits for
   answers or keeps a fixed, moderate rate.
-- **Kernel bypass.** Knot DNS and NSD can answer through AF_XDP, which is several times
-  faster than any figure here. They ran on ordinary sockets, as gslbd does.
+- **More than 8 cores,** or what the bypass does when the clients can send more than 4.8 million queries per second.
 - **The best settings of the others.** They are the packages of Ubuntu 24.04 with
   one thread for each CPU, no rate limit and minimal answers. Their authors would
   know more.
 - **Other hardware.** One CPU type, one NIC, one cloud, one day.
 
-## 8. Repeat it
+## 7. Repeat it
 
 ```sh
 go build -o . ./cmd/gslbd ./scripts/failover ./scripts/dnsload
@@ -308,11 +340,16 @@ scripts/failover/model.py timing kill.json
 # 3. From another host than the server:
 ./dnsload -addr SERVER:53 -name big.example.test -ecs -do
 
-# 4 and 5. servers.sh and gslbd go to root@SERVER:compare/, then "servers.sh setup" there.
-scripts/compare/run.py --server root@SERVER --target ADDR --clients root@A,root@B compare --cores 1
-scripts/compare/run.py --server root@SERVER --target ADDR --clients root@A,root@B scale --max 8
+# 4. servers.sh and gslbd (after "make bpf") go to root@SERVER:compare/, then "servers.sh setup" there.
+# The clients need dnsperf. "gslbd-bypass" is the binary gslbd with the bypass on.
+R="scripts/compare/run.py --server root@SERVER --target ADDR --clients root@A,root@B"
+$R --out scale.jsonl --servers gslbd,gslbd-bypass,gdnsd,knot,knot-xdp,nsd --cores 1,2,4,8 --work a --rounds 3 --open 1000
+$R --out scale.jsonl --servers gslbd-bypass --cores 8 --work a --rounds 3 --open 1000 --env IRQ_SHIFT=8 --suffix +shift
+$R --out kinds.jsonl --servers gslbd,gslbd-bypass,gdnsd,knot,knot-xdp,nsd --cores 1 --rounds 3
+$R --out latency.jsonl --servers gslbd,gslbd-bypass,gdnsd,knot-xdp --cores 4 --work "" --rates 100000,500000,1000000 --rounds 3
+scripts/compare/run.py --out scale.jsonl   # prints the table
 
-# 6. On an idle Linux host with dnsperf, as root, with --inflight 4000 and 256:
+# 5. On an idle Linux host with dnsperf, as root, with --inflight 4000 and 256:
 scripts/compare/loopback.py --cpus 4 --arrive 0,1 v0.3.0=./gslbd-v0.3.0 v0.4.0=./gslbd
 ```
 

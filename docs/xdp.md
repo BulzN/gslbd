@@ -10,7 +10,7 @@ verified, the text says so.
 
 A DNS server pays most of its cost in the kernel, before it sees a query. A flood therefore consumes CPU long before any application logic runs. The filter moves the cheapest decisions to the earliest point of the receive path, so that a packet that will be dropped is dropped there.
 
-The filter is optional, it is off by default, and it never answers a query. It only decides whether a packet is passed to the normal stack or dropped.
+The filter is optional, it is off by default, and it never answers a query. It only decides whether a packet is passed to the normal stack or dropped. With `bypass: true` it can also hand a query to `gslbd` directly, which section 10 describes.
 
 ## 2. Position in the packet path
 
@@ -242,4 +242,69 @@ Cost per packet on this machine, by the method of section 7, in one run: not a D
 
 No flood was sent. AWS forbids flooding from its instances ([EC2 testing policy](https://aws.amazon.com/ec2/testing/)), and makes no exception for a target of one's own. The rate at which this NIC can drop a flood, and the loss before the program runs when a receive queue overflows, are therefore still not measured.
 
-An OrbStack Ubuntu 24.04 VM named `scr` was used as a function check, not a capacity check. Kernel `7.3.7-orbstack`. The VM's `eth0` reports driver `veth`. `make chaos` passed there, including `TestXDPFloodFilter/native` on a veth pair inside the privileged container. On the VM's own `eth0`, gslbd attached in native mode (`ip -d link` showed `xdp`, not `xdpgeneric`) and in generic mode (`xdpgeneric`). After the process exited, `eth0` had no XDP program. What this run did not measure: line rate, a physical NIC, receive-queue overflow on that interface, and AF_XDP sockets. The tree has an XDP filter. It does not have an AF_XDP data path.
+An OrbStack Ubuntu 24.04 VM named `scr` was used as a function check, not a capacity check. Kernel `7.3.7-orbstack`. The VM's `eth0` reports driver `veth`. `make chaos` passed there, including `TestXDPFloodFilter/native` on a veth pair inside the privileged container. On the VM's own `eth0`, gslbd attached in native mode (`ip -d link` showed `xdp`, not `xdpgeneric`) and in generic mode (`xdpgeneric`). After the process exited, `eth0` had no XDP program. What this run did not measure: line rate, a physical NIC, and receive-queue overflow on that interface.
+
+### 9.2 Upgrades
+
+An interface has room for one XDP program. Up to v0.4.0, a `SIGUSR2` upgrade detached the program of the old process before the new one attached its own. When a first program comes or the last one goes, a driver starts its queues again and loses what is in them. On `ena` that cost 10,600 queries for each upgrade at 200,000 per second, which is all traffic for 53 ms.
+
+Now the old process hands its attachment to the new one, which replaces the program in it. The interface is never without a program and the queues go on. After the change, 15 upgrades with the filter and 5 with the bypass at the same rate lost nothing on `ena`. (Five more, right after the driver had been loaded, saw one gap of 73 ms. It did not come back and its cause is not known.) If the new process fails, the old one puts its own program back. When the interface or the mode has changed, the old attachment is removed first, and then the loss above occurs once. Tests, `TestXDPUpgrade`, `TestXDPBypass`, `TestAttachmentPassesOn`.
+
+An upgrade from v0.4.0 or older still detaches. Going back to such a version by `SIGUSR2` fails while `xdp` is on, and the running process goes on. Restart instead.
+
+## 10. The bypass
+
+```yaml
+xdp:
+  interface: ens5
+  mode: native
+  queries_per_second: 1000
+  bypass: true
+```
+
+### 10.1 What it does
+
+A query that passes the filter goes to `gslbd` through an AF_XDP socket, and the reply goes back to the driver the same way. Both leave out the network stack of the kernel. The answers are the same, byte for byte, because the same code makes them (`TestXDPBypass`, `TestBypassFrames`).
+
+It takes a query only if it is a plain one: UDP over IPv4 without options or over IPv6 without extension headers, not a fragment, on Ethernet without a VLAN tag, in one buffer, for an address and port on which `gslbd` listens. Everything else takes the kernel's way, to the sockets that stay open as before. That includes TCP, other interfaces, and all queries while the bypass is not up. New addresses of the host are found within 30 seconds, and until then their queries take the kernel's way too.
+
+The gain on a network card is in [measurements.md](measurements.md#4-v040-and-the-bypass-on-a-network-card).
+
+### 10.2 What it needs
+
+| Item | Requirement | Otherwise |
+|---|---|---|
+| Interface | Ethernet, MTU of 1500 or more. The `ena` driver of the kernel wants 3498 or less | `gslbd` does not start |
+| `dns.max_udp_size` | 1452 or less, so that every reply fits one frame | The configuration is refused |
+| Capabilities | Those of the filter, and CAP_NET_RAW. For the shared memory CAP_IPC_LOCK, or CAP_SYS_RESOURCE, or `LimitMEMLOCK=infinity` in systemd | `gslbd` does not start, and says which |
+| Memory | 16 MB for each receive queue, locked | |
+| Queues | As many receive queues as CPUs, or half as many (section 10.4). `ena` gives XDP at most half of its queues | Queues are shared out over the readers |
+| Zero-copy | A driver that supports it. The log line `xdp bypass on` says `zero_copy` | The kernel copies each packet, which still leaves out its network stack |
+
+`ena` in Linux 7.0 has no zero-copy. The driver that Amazon publishes has it (measured with 3.0.0), for frames of one page. That is why a frame here is 4 KiB.
+
+### 10.3 What changes for the operator
+
+- **The firewall of the host does not see these queries.** Neither do connection tracking, `tcpdump` and the reverse path filter. The budget of the filter is what protects the server. Rules that drop DNS clients have to be on the network, or in `gslbd`.
+- **Replies go to the MAC address that the query came from.** No route and no neighbour is looked up. Where queries and replies must take different routers, do not use it.
+- **The server's own statistics about waiting have a gap.** `gslb.dns.queue.delay` and `dns.shed_after` know nothing about a query on this way, because the frame has no time of arrival. Up to 2,048 queries wait for each queue. More are dropped by the kernel and counted as `receive_ring` in `gslb.dns.dropped`.
+- **An upgrade needs the queues free.** The old process gives them up first, and the kernel's sockets answer until the new one has them. A kernel with lazy RCU callbacks (`CONFIG_RCU_LAZY`) can take 10 seconds for that. No query is lost meanwhile (`TestXDPBypassQueueTaken`).
+- **With zero-copy, an upgrade interrupts the card.** Amazon's driver starts all queues again for each AF_XDP socket that comes or goes. With 8 queues that is 16 times for each upgrade, and about 4% of all queries failed in a test with five upgrades in 14 seconds. Take the node out of the anycast first. Copy mode does not have this.
+- **Turning it on takes a restart or an upgrade,** not a reload.
+
+### 10.4 Interrupts
+
+With a queue for each CPU, the CPU that takes the interrupt also answers. When the network card has only half as many queues for XDP as the host has CPUs, the other half would be idle. Then give each queue's interrupt to the second thread of the core whose first thread answers:
+
+```sh
+# 8 cores with threads 0 to 7 and 8 to 15, 8 queues: the reader of queue i runs on CPU i, its interrupt on i + 8
+i=0; for q in $(awk '/ens5-/ {sub(":", "", $1); print $1}' /proc/interrupts); do
+  echo $((i + 8)) > /proc/irq/$q/smp_affinity_list; i=$((i + 1)); done
+```
+
+On 8 cores this gave 21% more queries per second. On 4 cores, where every thread has a queue, it gave nothing. Set it after `gslbd` has started, because the driver forgets it when a first program comes, and stop `irqbalance`.
+
+### 10.5 What was tried and left out
+
+- **Polling for 50 µs before going to sleep,** as library operating systems like Demikernel do all the time. The median fell by 2 µs, of about 70, and the CPU time of an answer at 100,000 per second tripled.
+- **Busy polling in the kernel** (`SO_PREFER_BUSY_POLL`) on the ordinary sockets. 4% to 6% fewer queries per second.
