@@ -71,7 +71,7 @@ file or an image was built by this repository's workflow from the tagged commit.
 It needs the [GitHub CLI](https://cli.github.com).
 
 ```sh
-v=0.4.0
+v=0.5.0
 gh attestation verify "gslbd_${v}_linux_amd64.tar.gz" --repo BulzN/gslbd \
   --signer-workflow BulzN/gslbd/.github/workflows/build.yml
 gh attestation verify "oci://ghcr.io/bulzn/gslbd:${v}" --repo BulzN/gslbd \

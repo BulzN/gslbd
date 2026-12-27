@@ -1220,13 +1220,13 @@ Without the bypass there is nothing to set. Look at `gslb.dns.helped`: a high sh
 
 ## 15. Releases
 
-The current release is `v0.4.0`. [CHANGELOG.md](CHANGELOG.md) says what each one changes. While the major version is 0, configuration and metrics can still change.
+The current release is `v0.5.0`. [CHANGELOG.md](CHANGELOG.md) says what each one changes. While the major version is 0, configuration and metrics can still change.
 
 A tag on `main` publishes a release. The workflow builds one image and copies the binaries out of it, so the tarball and the container are the same program. The binaries are static. On amd64 they run on every x86-64
 host, because the query path has no use for newer instructions. Platforms are `linux/amd64`, `linux/arm64` and `linux/s390x`, which are those of the Red Hat base image.
 
 From v0.4.0 on, image and files are signed, with provenance that says which commit and workflow built them. [Verify a release](docs/cloud-native.md#verify-a-release) has the commands. The image is
-`ghcr.io/bulzn/gslbd:0.4.0`. Pin its digest. There is no `latest`, because a tag that moves is not a version.
+`ghcr.io/bulzn/gslbd:0.5.0`. Pin its digest. There is no `latest`, because a tag that moves is not a version.
 
 # Appendices
 

@@ -4,7 +4,7 @@ What each release changes for a person who runs it. Security changes come first
 and say who is affected. A release cannot be built without its section here
 (`scripts/changes.sh`), and the section becomes the release notes.
 
-## Unreleased
+## 0.5.0 (2026-12-28)
 
 ### Fixed
 
@@ -20,7 +20,8 @@ and say who is affected. A release cannot be built without its section here
 
 - `xdp.bypass`: queries go to gslbd around the kernel's network stack (AF_XDP), and so do the answers. On a network
   card it doubles the rate of a core, and with a zero-copy driver it gives four times as much. It is off by
-  default. The firewall of the host and `tcpdump` do not see these queries. Read
+  default. The firewall of the host and `tcpdump` do not see these queries. It does not work on a bond or
+  under VLAN interfaces, and gslbd then refuses to start. With zero-copy an upgrade interrupts the network card. Read
   [docs/xdp.md](https://github.com/BulzN/gslbd/blob/main/docs/xdp.md#10-the-bypass) first.
 - `receive_ring` as a reason in `gslb_dns_dropped_total`.
 

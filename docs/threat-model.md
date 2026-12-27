@@ -4,7 +4,7 @@ What gslbd is made of, who acts on it, what an attacker could want, and what
 stands in the way. Each defense names its test, or says that there is none. The last section
 lists what is known and accepted, which is the part to read before running it.
 
-Reviewed for v0.4.0. It is reviewed again when an interface is added or a
+Reviewed for v0.5.0. It is reviewed again when an interface is added or a
 vulnerability is found.
 
 ## 1. Actors and actions
