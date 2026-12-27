@@ -49,6 +49,7 @@ func run() error {
 	}
 	path := flag.String("config", defaultPath, "configuration file (env GSLBD_CONFIG)")
 	check := flag.Bool("check", false, "validate the configuration and exit")
+	geo := flag.String("geoip", "", "print the region a client `address` is steered to and exit")
 	debug := flag.Bool("debug", false, "debug logging")
 	kg := addKeygenFlags()
 	flag.Parse()
@@ -71,6 +72,9 @@ func run() error {
 	}
 	if *kg.zone != "" {
 		return keygen(kg, cfg)
+	}
+	if *geo != "" {
+		return printSteer(os.Stdout, cfg, *geo)
 	}
 	if *check {
 		printCheckMath(os.Stdout, cfg)
@@ -126,6 +130,7 @@ func run() error {
 
 	opts := dnsserver.Options{
 		MaxUDPSize:           cfg.DNS.MaxUDPSize,
+		MaxUDPNoCookie:       cfg.DNS.MaxUDPNoCookie,
 		MaxTCPConns:          cfg.DNS.MaxTCPConns,
 		MaxTCPConnsPerSource: cfg.DNS.MaxTCPConnsPerSource,
 		TCPIdle:              cfg.DNS.TCPIdleTimeout.D(),

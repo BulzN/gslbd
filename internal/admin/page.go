@@ -276,7 +276,7 @@ type backendData struct {
 	Probe, ProbeClass  string
 	ProbeDetail        string
 	Serving, Attention bool
-	Override           string
+	Report, Override   string
 }
 
 func clock(t time.Time) string {
@@ -344,6 +344,19 @@ func overrideWords(o state.Override) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
+// reportWords says what was reported of the backend's capacity, "" when
+// nothing holds it below full.
+func reportWords(b *state.Backend) string {
+	switch c := b.Capacity(); c {
+	case state.FullCapacity:
+		return ""
+	case 0:
+		return "Reported down"
+	default:
+		return "Reported at " + strconv.FormatUint(uint64(c), 10) + "% capacity"
+	}
+}
+
 // weightText is the configured weight, and the effective one when an
 // override changes it.
 func weightText(b *state.Backend, o state.Override) string {
@@ -364,7 +377,7 @@ func backendView(now time.Time, s *state.Snapshot, b *state.Backend, v view) bac
 		Addr: b.Addr.String(), URL: v.url("/backend/"+b.Addr.String(), v.Page), Region: s.RegionName(b.Region),
 		Priority: b.Priority, Weight: weightText(b, o),
 		Probe: text, ProbeClass: class, ProbeDetail: detail,
-		Serving: serving, Override: overrideWords(o),
+		Serving: serving, Report: reportWords(b), Override: overrideWords(o),
 		Attention: !serving || overridden(o) || class == "bad",
 	}
 }
@@ -514,6 +527,7 @@ type listing struct {
 	Probe, ProbeClass string
 	ProbeDetail       string
 	Serving           bool
+	Report            string
 }
 
 type stateChoice struct {
@@ -562,7 +576,7 @@ func (p *pages) backendPage(a netip.Addr, v view, chosen, was state.Override, ms
 				}
 				text, class, detail := probe(now, b.Health)
 				out.Listings = append(out.Listings, listing{Domain: d.Name, Priority: b.Priority, Weight: weightText(b, b.Override()),
-					Probe: text, ProbeClass: class, ProbeDetail: detail, Serving: b.Up()})
+					Probe: text, ProbeClass: class, ProbeDetail: detail, Serving: b.Up(), Report: reportWords(b)})
 			}
 		}
 	}

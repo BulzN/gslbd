@@ -173,6 +173,10 @@ What is missing is missing on purpose, or it is still on the roadmap.
   (HAProxy's `set server state` and `set weight`, gdnsd's `admin_state`).
   Every change is logged with the address, the value before and after, and
   the client that made it
+- Health from outside the process, `PUT /api/v1/reports/<address>`. A
+  controller, or a backend about to stop, reports how much of its capacity a
+  backend can serve, 0 to 100%. A report is a lease: a reporter that dies
+  cannot keep a backend out
 - An operator page on the admin port (`http://127.0.0.1:9353/`): every
   domain and backend, what DNS does with it and why, search, a filter for
   what needs attention, and the overrides above. The server writes HTML.
@@ -186,6 +190,8 @@ What is missing is missing on purpose, or it is still on the roadmap.
   and recovery time, false-down rate, the same rate for loss that comes in
   bursts, how a backend that loses part of its probes is treated, and a
   Little's-law sizing warning for the probe concurrency
+- `gslbd -geoip <address>` prints the region one client address is steered to,
+  what matched it, and the regions tried after that one
 - A detector for gray failure, `detector: cusum` (Page's CUSUM). A backend
   that answers but loses a quarter of its requests is taken out, which three
   failures in a row never do
@@ -213,6 +219,9 @@ What is missing is missing on purpose, or it is still on the roadmap.
   slips send real clients to TCP. Clients with a valid DNS cookie are
   exempt, and client-cookie-only clients get BADCOOKIE so they can earn
   that exemption
+- An optional smaller UDP limit for clients without a valid DNS cookie
+  (`dns.max_udp_size_without_cookie`), which bounds what one forged query can
+  reflect. See [the measurement](#what-one-forged-query-reflects)
 - **In-kernel flood filter (XDP)**, a per-source-network query budget
   (GCRA, exact across CPUs through compare-and-swap) enforced in the driver
   on interfaces with native XDP, and after the socket buffer is allocated on
@@ -338,16 +347,40 @@ the 800 ns of kernel work. That host had AVX2 and no AVX-512. v3 was not
 measured, because the only NIC was the uplink. v4 was not built. There is
 no runtime CPU dispatcher.
 
-Selection cost against pool size (state package benchmark, M4).
+Selection cost against pool size (state package benchmark, M4, medians of 6
+runs). It includes the atomic loads of the probe's and the quorum's verdict.
 
 | backends | 2 | 4 | 16 | 64 | 100 |
 |---|---|---|---|---|---|
-| weighted random (ns) | 23 | 28 | 48 | 139 | 219 |
-| affinity / weighted HRW (ns) | 30 | 40 | 119 | 421 | 673 |
+| weighted random, 1 answer (ns) | 27 | 37 | 93 | 287 | 428 |
+| weighted random, 4 answers (ns) | | 74 | 161 | 527 | 923 |
+| affinity / weighted HRW (ns) | 35 | 53 | 175 | 648 | 994 |
 
-Both are linear. Up to about 16 backends, selection costs under 15% of the
-per-packet kernel cost. At 100 backends with affinity it costs almost as much
-as the kernel. That is where a precomputed O(1) table pays off (roadmap).
+All are linear. Up to about 16 backends, selection costs at most 22% of the
+per-packet kernel cost. At 100 backends, affinity and several answers cost
+more than the kernel. That is where a precomputed O(1) table pays off
+(roadmap).
+
+### What one forged query reflects
+
+The size of the UDP answer to an EDNS query of 40 to 45 bytes, with
+`max_udp_size` at its default of 1232. The signed zone has two keys, as during a
+rollover.
+
+| Query | Unsigned | Signed, ECDSA P-256 | Signed, RSA 2048 |
+|---|---|---|---|
+| A, one address | 60 B, 1.4x | 274 B, 6.2x | 658 B, 15x |
+| AAAA, 16 addresses | 492 B, 11x | 706 B, 16x | 1090 B, 25x |
+| A name that does not exist | 118 B, 2.6x | 840 B, 19x | truncated, 1.0x |
+| DNSKEY | | 414 B, 10x | 1190 B, 30x |
+
+So address answers are small, and signed ones are not. `rate_limit` bounds
+what one victim network receives. `dns.max_udp_size_without_cookie: 128`
+bounds every single answer: whatever is larger is sent truncated, at about
+the size of the query (42 bytes for the 16 addresses, measured by
+`TestUDPSizeWithoutCookie`), and a real client asks again over TCP, or over
+UDP with its cookie. It is off by default, because at 128 every signed answer
+costs a resolver that sends no cookies a TCP connection.
 
 The E2E load test (`make loadtest`) runs an optimised binary and its Go
 client on the same 10-vCPU VM. It held **895K queries/s for 10 s with zero
@@ -393,6 +426,9 @@ It runs on Linux only. On macOS, `make e2e` runs it in Docker.
 | The same rendezvous vectors on six architectures, including big endian and 32 bit | `TestVectors`, `make determinism` |
 | Pins drain or force a backend at once, the drained one stays out even when failing open, and pins survive a reload and a restart | `TestBackendPins` |
 | Anycast over real eBGP between two BIRDs: announced when ready, withdrawn when the DNS self-check fails (0.7–0.8 s) and back (0.4 s), withdrawn 2–3 ms after SIGKILL with no gslbd code running, no gap across a SIGUSR2 upgrade, withdrawn at SIGTERM while still answering | `TestChaosAnycastBGP`, `TestTUNRoutes` (`make chaos`) |
+| A backend that reports capacity 0 is out of the next answer while its probe still passes, and the page, the status and the metrics say why. 25% capacity gets 0.25 / 1.25 of the answers, failing open brings it back, a reload keeps the report, and it ends by itself when the reporter falls silent | `TestCapacityReports` |
+| With two answers out of weights 100, 1, 1 and 1, the three equal backends are answered equally often. Every random number is tried for 13 weight lists, and the probabilities compared as whole numbers | `TestAnswerSetsFollowWeights`, `TestSpreadIsExact` |
+| A 42 byte query for 16 addresses is answered with 490 bytes, and with 42 when the client has no valid cookie and `max_udp_size_without_cookie` is set. TCP and a cookie get the whole answer | `TestUDPSizeWithoutCookie` |
 | A weight override splits answers as computed, a down pin comes back when failing open like a real outage, cross-site and rebound-host requests are refused, and overrides survive a restart | `TestBackendOverrides` |
 | The operator page in headless Chromium against the real binary: it shows the status, drains and reweights through its form (and DNS follows), picks up a change made with curl by itself, refuses to overwrite an override that changed while the form was open, shows a write refused for its Host (DNS rebinding) instead of hiding it, runs no script, and meets no Content-Security-Policy violation | `TestUI` |
 | The page at 2,000 domains and 10,000 backends: one page of 200 rows (8,254 DOM nodes), first render 0.10 s, 48 ms of main-thread work per reload, a JavaScript heap of 0.7 MB, its counts equal to the status API's, search in 72 ms, the attention filter and next page in 136 ms, an override from page 2 in 107 ms, and 0 of 5,254 DNS queries failed meanwhile (p99 0.7 ms) | `TestUILoad` |
@@ -404,7 +440,7 @@ It runs on Linux only. On macOS, `make e2e` runs it in Docker.
 | A dns check (SERVFAIL), a udp send/expect check (no answer) and a tcp banner check (`554` instead of `220`) each take their backend down and bring it back | `TestHealthCheckTypes` |
 | `fast_interval` confirms a failure in about one interval, against three without it | `TestHealthFastInterval` |
 | Geo steering with ECS scope, fallback regions, `up_threshold`, and affinity that moves only a failed backend's clients and moves them back | `TestSteering` |
-| Steering from a GeoIP database written by MaxMind's own writer: by country, by continent, by a region the record names, configured prefixes first, unknown networks to every backend, a database update on SIGHUP, and `-check` flagging a country code the database does not use | `TestSteeringGeoIP` |
+| Steering from a GeoIP database written by MaxMind's own writer: by country, by continent, by a region the record names, configured prefixes first, unknown networks to every backend, a database update on SIGHUP, `-check` flagging a country code the database does not use, and `-geoip` naming the region the queries are then steered to | `TestSteeringGeoIP` |
 | SIGHUP applies atomically, never flaps health, keeps serving on a rejected config, and removes domains | `TestReload` |
 | SIGTERM exits promptly with idle TCP clients connected | `TestGracefulShutdown` |
 | Two SIGUSR2 upgrades in a row under load with **0 failed queries**. The admin listener moves too | `TestZeroLossUpgrade` |
@@ -682,12 +718,69 @@ seeing the connections.
   stickiness with no state at all.
 - **Passive health checks (`max_fails`, `observe layer7`).** The same reason.
   There is no traffic to observe.
-- **`agent-check`.** It needs an agent on every backend host. Pins cover the
-  operator case, HTTP checks cover the rest.
+- **`agent-check`.** gslbd does not connect to an agent on every backend
+  host. What such an agent would say, drain or a percent of the weight, can be
+  pushed to the reports API, see the next section.
 - **Backends named by host name, re-resolved (`server-template`, `resolve`).**
   Useful, but it adds a resolver client with its own failure modes. Backends
   are configured as addresses.
 - **Maglev and GUE.** See the reasoning under selection above.
+
+## Ideas taken from Google's SRE book
+
+Chapters 19 and 20 of *Site Reliability Engineering* [63, 64] describe how
+Google balances load between and inside datacenters. Most of chapter 20
+belongs to a client that sees each request and each response. gslbd sees
+neither. It answers a name, and the answer is then cached. The test for each
+idea is which signal it needs.
+
+**Adopted.**
+
+- **The lame duck state → `PUT /api/v1/reports/<address>?capacity=0`.** A
+  server that is about to stop still answers, and asks for no new clients.
+  Waiting for its probe to fail loses the detection time. A report takes it
+  out of the next answer. Resolvers keep the old answer for up to the TTL, and
+  some for longer, so the backend has to keep serving for at least that long.
+  In the book the news takes one or two round trips. Here it takes a TTL.
+- **The capability score of weighted round robin → `capacity=1..99`.** The
+  book's clients weigh each backend by what it says it can do, because
+  counting requests left the most loaded task with twice the load of the
+  least. Here a reporter says it, for example ready pods over wanted pods. A
+  site at 30% gets 30% of its weight, and counts as 30% up for `up_threshold`.
+  gslbd does not work the number out from CPU load itself. An answer keeps
+  acting for a TTL after it was given, and a loop with that much delay
+  oscillates unless it is tuned to the service.
+- **Records are picked at random, "and each will attract a roughly equal
+  amount of traffic" → systematic sampling.** Checking gslbd against that
+  sentence found a bug. With several answers and no affinity, the first was
+  drawn by weight and the others were its neighbours in the list. BIND and
+  Unbound rotate the records by default, so the neighbours get as much traffic
+  as the first. With weights 100, 1, 1 and 1 and two answers, 3,000 queries
+  answered the three equal backends 2,933, 62 and 67 times. Now each address
+  is answered in proportion to its weight. The method is under
+  [Mathematics](#mathematics).
+
+**Already there.** Lame duck for gslbd itself (`shutdown_delay`, `/readyz`,
+the anycast withdrawal), slow start for a task that has just restarted
+(`rampup`), a low TTL, small answers, client location through
+EDNS Client Subnet, and consistent hashing.
+
+**Rejected.**
+
+- **Flow control and least-loaded round robin.** They count the active
+  requests on each connection. There are none to count.
+- **Deterministic subsetting.** It hands each client a slice of the backends,
+  so that not every client holds a connection to every backend. It
+  needs clients numbered from 0 without gaps. Resolvers have no number. With
+  `affinity: client`, rendezvous hashing gives each client network its own
+  `max_answers` backends without one, and pays with the binomial spread that
+  the book shows for random subsets.
+- **Counting errors as load, against sinkholing.** A task that fails fast
+  attracts traffic only when the balancer prefers fast tasks. gslbd never
+  looks at latency. A fast error is a failed probe (`expect`, `expect_body`).
+- **Estimating the users behind each resolver.** It needs the traffic of the
+  service, joined with the DNS queries. That is a data pipeline. Its result
+  can come in as weights, or as an MMDB file.
 
 ## Ideas taken from Vinyl Cache
 
@@ -801,8 +894,9 @@ location is not in the server yet. Sources are in [References](#references).
 
 | Problem | Where | Cost |
 |---|---|---|
-| Weighted pick | `state.pickTier` | $`O(n)`$, about 2 ns per backend, 0 alloc |
-| Sticky pick | `state.pickRank`, `state.negLn` | $`O(n)`$, about 8 ns per backend |
+| Weighted pick, one answer | `state.pickTier` | $`O(n)`$, about 4 ns per backend, 0 alloc |
+| Weighted pick, $`k`$ answers | `state.pickSpread` | $`O(n)`$, $`O(n \min(n,k))`$ at worst, about 9 ns per backend, 0 alloc |
+| Sticky pick | `state.pickRank`, `state.negLn` | $`O(n)`$, about 10 ns per backend |
 | Large pools, above 16 with affinity | roadmap | $`O(1)`$ per query, $`O(M)`$ per health event |
 | Slow start | `state.group`, `state.rampWeight` | $`O(1)`$ |
 | False alarms on a Gilbert channel | `qos.Gilbert`, `config.Check.Math`, `gslbd -check` | $`O(\mathrm{fall})`$ |
@@ -819,6 +913,32 @@ location is not in the server yet. Sources are in [References](#references).
 | Standing queue bound | `serveUDP` (`SO_TIMESTAMPNS`) | $`O(1)`$ per packet. One clock read per batch |
 
 Weighted pick has no closed form. It is a cumulative scan of the eligible group.
+
+With $`k`$ answers there are two ways a client may use them, and both should
+follow the weights. A client that takes the first address needs the first line
+below. When the order is shuffled on the way, a backend gets $`1/k`$ of the
+traffic of every set it is in, so it needs the second.
+
+```math
+P(\mathrm{first} = i) = \frac{w_i}{W}, \qquad P(i \in S) = \frac{k\,w_i}{W}, \qquad W = \sum_j w_j
+```
+
+Systematic sampling [62] gives both from one random number $`r`$ in
+$`[0, W)`$. The backends are laid end to end, each as long as its weight, and
+the set is what lies at these points.
+
+```math
+\left(r + \frac{jW}{k}\right) \bmod W, \qquad j = 0, \ldots, k-1
+```
+
+A backend with $`k\,w_i \ge W`$ cannot get its share, because an answer holds
+it once. It is in every set, and the rule is applied to the other backends
+with the points that are left, until no backend is that heavy. Drawing without
+replacement, as the sticky pick does, is simpler but only comes close to the
+second line: with weights 3, 1, 1 and 1 and two answers, the heavy backend
+gets 40% of the shuffled traffic instead of 50%. It can also answer any of the
+$`\binom{n}{k}`$ sets, and a signed zone has to sign each one. Systematic
+sampling answers at most $`n`$.
 
 Sticky pick is weighted rendezvous. Only the failed backend's keys move [1, 2].
 $`-\ln u`$ comes from a table of 4096 entries with interpolation, and the
@@ -1144,8 +1264,12 @@ Selection runs in this order.
 
 1. The client's region, then its fallback regions, then all backends.
 2. Within those, the lowest priority with enough weight up.
-3. Without affinity, one backend picked at random by weight, then the next
-   ones in list order to fill `max_answers`.
+3. Without affinity, `max_answers` backends drawn at random by weight. The
+   first one follows the weights, and so does how often a backend is in the
+   answer at all, see [Mathematics](#mathematics). An address is answered at
+   most once, so a backend with more than 1/`max_answers` of the weight is in
+   every answer and still gets less than its share from clients that shuffle.
+   Use `max_answers: 1`, the default, when uneven weights must hold exactly.
 4. With affinity, the best `max_answers` backends by weighted rendezvous
    hash of the client network. A failure takes one address out of a client's
    set and puts one in. No surviving address leaves the set, and the clients
@@ -1302,6 +1426,24 @@ container uses [deploy/compose.yaml](deploy/compose.yaml). Kubernetes is
     127.0.0.1) to change anything. `PUT /api/v1/pins` also takes
     `was_state` and `was_weight`, and returns 409 if that override has
     changed since the client last read it.
+  - write, `PUT /api/v1/reports/<address>?capacity=<0..100>&ttl=<1s..1h>`,
+    under the same rules. It says how much of its weight a backend can serve
+    now, and `GET /api/v1/reports` lists what is in force.
+    - 0 is a veto. The backend is down although its probe passes. A report
+      cannot bring back a backend whose probe fails.
+    - It is not a vote in the quorum. One down vote of two is no majority,
+      so a pod that is not ready would stay in the answers.
+    - It holds for `ttl` unless it is renewed. Renew it at a third of that.
+      When it ends, gslbd logs it, and the probe decides again.
+    - `state=up` overrules it, and `drain` and `down` hold beside it. The
+      operator and the reporter never overwrite each other.
+    - If every backend is reported down, a domain with `fail_open` answers
+      them all, as when every probe fails.
+    - Reports live in memory, per process. After a restart or an upgrade,
+      reported backends are back until the reporter renews.
+    - Writes come from loopback only, so the reporter runs on the gslbd host,
+      or as a second container in its pod. It uses the admin token, so it can
+      do everything else that token allows.
 - **Configuration in CUE.** see [examples/gslb.cue](examples/gslb.cue).
   Comprehensions generate a domain per service and a backend per site.
   Operators can validate without gslbd.
@@ -1358,8 +1500,9 @@ container uses [deploy/compose.yaml](deploy/compose.yaml). Kubernetes is
 - **An L7 proxy (pingora).** Pingora is a Rust framework. Put Envoy, HAProxy
   or pingora behind gslbd's answers.
 - **A Kubernetes operator (k8gb).** It needs the dynamic API first (roadmap
-  item 3). k8gb takes health from Pod readiness. gslbd probes actively, and a
-  controller can feed it readiness later.
+  item 3). k8gb takes health from Pod readiness. gslbd probes actively, and
+  a controller can feed it readiness through the reports API. That controller
+  is not written.
 - **Zone transfers, and record types beyond A/AAAA/SOA/NS (plus the DNSSEC
   types a signed zone needs).** not built. Static records (for example,
   in-zone NS addresses) are domains without a check. DNSSEC itself is
@@ -1486,7 +1629,7 @@ GPL-3.0-or-later. From those, ideas only.
 
 ## References
 
-Sources 1 to 51 were read at the original. Sources 52 to 61 were checked against Crossref for title, venue, pages and year. The results used from them (Page's CUSUM, Moustakides' optimality, Lorden's bound, the Gilbert channel) are textbook ones, and each is checked here by a test against an exact computation or a simulation.
+Sources 1 to 51, 63 and 64 were read at the original. Sources 52 to 62 were checked against Crossref for title, venue, pages and year. The results used from them (Page's CUSUM, Moustakides' optimality, Lorden's bound, the Gilbert channel, systematic sampling) are textbook ones, and each is checked here by a test against an exact computation or a simulation.
 
 1. Thaler, Ravishankar. *Using Name-Based Mappings to Increase Hit Rates.* IEEE/ACM ToN, 1998. https://doi.org/10.1109/90.663936
 2. Schindelhauer, Schomaker. *Weighted Distributed Hash Tables.* SPAA 2005. https://forum.cone.informatik.uni-freiburg.de/pubs/WDHT.pdf
@@ -1525,6 +1668,9 @@ Sources 1 to 51 were read at the original. Sources 52 to 61 were checked against
 59. Chen, Toueg, Aguilera. *On the Quality of Service of Failure Detectors.* IEEE Transactions on Computers 51(5):561-580, 2002. https://doi.org/10.1109/TC.2002.1004595
 60. Huang et al. *Gray Failure, The Achilles' Heel of Cloud-Scale Systems.* HotOS 2017. https://doi.org/10.1145/3102980.3103005
 61. The Go Programming Language Specification, floating-point operators, an implementation may fuse a multiply and an add into one operation. https://go.dev/ref/spec#Floating_point_operators
+62. Madow. *On the Theory of Systematic Sampling, II.* Annals of Mathematical Statistics 20(3):333-354, 1949. https://doi.org/10.1214/aoms/1177729988
+63. Lewandowski. *Load Balancing at the Frontend.* Site Reliability Engineering, chapter 19, Google. https://sre.google/sre-book/load-balancing-frontend/
+64. Forero Cuervo. *Load Balancing in the Datacenter.* Site Reliability Engineering, chapter 20, Google. https://sre.google/sre-book/load-balancing-datacenter/
 - Vinyl Cache documentation, probes https://vinyl-cache.org/docs/trunk/reference/vcl-probe.html, directors https://vinyl-cache.org/docs/trunk/reference/vmod_directors.html, VTC https://vinyl-cache.org/docs/trunk/reference/vtc.html
 
 ## License

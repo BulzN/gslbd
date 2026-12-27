@@ -249,6 +249,7 @@ type statusDoc struct {
 			LocalUp       bool    `json:"local_up"`
 			Pin           string  `json:"pin"`
 			WeightPercent int     `json:"weight_percent"`
+			Capacity      int     `json:"capacity"`
 			Answers       uint64  `json:"answers"`
 			AnswerShare   float64 `json:"answer_share"`
 			WeightShare   float64 `json:"weight_share"`

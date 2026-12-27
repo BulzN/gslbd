@@ -5,6 +5,10 @@ listen:
 
 dns:
   max_udp_size: 1232        # DNS flag day 2020 / RFC 9715 (max 1400). Larger answers fall back to TCP
+  # The same for clients without a valid DNS cookie, whose address may be
+  # forged. 0: no difference. 128 stops amplification, and sends resolvers
+  # that use no cookies to TCP for every signed answer.
+  max_udp_size_without_cookie: 0
   max_tcp_conns_per_source: 25  # RFC 9210 4.5
   nsid: ""                  # RFC 5001 identifier for anycast debugging. Empty: never sent
   # RFC 9018 cookie secret (32 hex digits). Set the same value on every

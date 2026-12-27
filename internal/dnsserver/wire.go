@@ -472,6 +472,12 @@ func (w *worker) finish(q *query, rcode int, aa bool, tcp bool) []byte {
 		if q.edns {
 			limit = min(max(int(q.udpSize), minUDP), w.srv.opts.MaxUDPSize)
 		}
+		if n := w.srv.opts.MaxUDPNoCookie; n > 0 && !q.cookieOK {
+			// The source address may be forged and the answer aimed at its
+			// owner. A real client comes back over TCP, or, if it sent a
+			// client cookie, with the server cookie this response carries.
+			limit = min(limit, n)
+		}
 	}
 	var cookie [serverCookieLen]byte
 	haveCookie := q.edns && q.cookieLen > 0

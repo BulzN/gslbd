@@ -198,6 +198,48 @@ func Handler(o Options) http.Handler {
 		}
 		writeJSON(w, o.Pins.List())
 	})
+	// What a backend can take, told from outside: PUT /api/v1/reports/<address>
+	// ?capacity=<0..100>&ttl=<duration>. 0 takes it out, 100 ends the report,
+	// and a report not renewed within ttl ends by itself, see state.Pins.Report.
+	// Reporters call this every few seconds for every address, so the answer
+	// is empty and only a change that takes a backend out or back is logged.
+	mux.HandleFunc("GET /api/v1/reports", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, o.Pins.Reports())
+	})
+	mux.HandleFunc("PUT /api/v1/reports/{addr}", func(w http.ResponseWriter, r *http.Request) {
+		if !o.writable(w, r) {
+			return
+		}
+		a, err := netip.ParseAddr(r.PathValue("addr"))
+		if err != nil {
+			http.Error(w, "addr: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		args := r.URL.Query()
+		capacity, err := strconv.ParseUint(args.Get("capacity"), 10, 32)
+		if err != nil || capacity > state.FullCapacity {
+			http.Error(w, "capacity: percent the backend can serve now, 0 to "+strconv.Itoa(state.FullCapacity), http.StatusBadRequest)
+			return
+		}
+		ttl, err := time.ParseDuration(args.Get("ttl"))
+		if err != nil || ttl < minReportTTL || ttl > maxReportTTL {
+			http.Error(w, "ttl: how long the report holds unless renewed, "+minReportTTL.String()+" to "+maxReportTTL.String(), http.StatusBadRequest)
+			return
+		}
+		if !snap.Load().HasBackend(a) {
+			http.Error(w, "no domain lists "+a.String(), http.StatusNotFound)
+			return
+		}
+		before, err := o.Pins.Report(a, uint32(capacity), ttl)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if (before == 0) != (capacity == 0) {
+			o.Log.Info("capacity reported", "who", o.who(r), "addr", a, "from", before, "to", capacity, "ttl", ttl, "remote", r.RemoteAddr)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
@@ -288,6 +330,13 @@ func refusal(r *http.Request) string {
 	}
 	return ""
 }
+
+// A report shorter than a second would lapse between two renewals. One longer
+// than an hour is not a report any more but an override, which has its own API.
+const (
+	minReportTTL = time.Second
+	maxReportTTL = time.Hour
+)
 
 // change is what an operator asks of one address's override: the fields to
 // set (nil: leave it), and, from a page, the value it showed, so that a
@@ -400,6 +449,8 @@ type BackendStatus struct {
 	Pin      string `json:"pin,omitempty"` // operator override, absent on auto
 	// The operator's weight override, in percent of weight; 100 when none.
 	WeightPercent uint32 `json:"weight_percent"`
+	// What was last reported of its capacity, in percent; 100 when nothing is.
+	Capacity uint32 `json:"capacity"`
 	// With affinity only: estimated first answers since the configuration
 	// was loaded, the share of the domain's answers that is, and the share
 	// its weight asks for among the backends of its priority and family.
@@ -420,7 +471,7 @@ func status(s *state.Snapshot) Status {
 			for i := range bs {
 				b := &bs[i]
 				ov := b.Override()
-				st := BackendStatus{Addr: b.Addr.String(), Weight: b.Weight, Priority: b.Priority, Region: s.RegionName(b.Region), Up: b.Up(), LocalUp: true, WeightPercent: ov.Weight}
+				st := BackendStatus{Addr: b.Addr.String(), Weight: b.Weight, Priority: b.Priority, Region: s.RegionName(b.Region), Up: b.Up(), LocalUp: true, WeightPercent: ov.Weight, Capacity: b.Capacity()}
 				if ov.State != state.PinAuto {
 					st.Pin = ov.State.String()
 				}

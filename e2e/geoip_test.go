@@ -19,8 +19,8 @@ import (
 // whose record names a region itself (what a database built from RTT
 // measurements would hold), configured prefixes winning over the database,
 // unknown networks getting every backend, a database update applied on
-// SIGHUP, and gslbd -check reporting coverage and a country code the
-// database does not use.
+// SIGHUP, gslbd -check reporting coverage and a country code the database
+// does not use, and gslbd -geoip naming the region of one address.
 func TestSteeringGeoIP(t *testing.T) {
 	dir := t.TempDir()
 	db := filepath.Join(dir, "geo.mmdb")
@@ -57,6 +57,22 @@ domains:
 	if err != nil || !strings.Contains(string(out), "1 networks in region eu") || !strings.Contains(string(out), "2 networks in region us") ||
 		!strings.Contains(string(out), "warning: geoip "+db+": no network of region uk") {
 		t.Fatalf("-check: %v\n%s", err, out)
+	}
+
+	// -geoip gives, per address, the region the queries below are steered to.
+	for addr, want := range map[string]string{
+		"192.0.2.1":          "192.0.2.1: region eu (matched by geoip), then us, every backend\n",
+		"192.0.2.129":        "192.0.2.129: region us (matched by networks), then every backend\n",
+		"::ffff:203.0.113.9": "::ffff:203.0.113.9: region us (matched by geoip), then every backend\n",
+		"100.64.1.1":         "100.64.1.1: no region, every backend\n",
+		"2001:db8::1":        "2001:db8::1: no region, every backend\n",
+	} {
+		if out, err := exec.Command(gslbdBin, "-geoip", addr, "-config", path).Output(); err != nil || string(out) != want {
+			t.Errorf("-geoip %s: %v %q, want %q", addr, err, out, want)
+		}
+	}
+	if out, err := exec.Command(gslbdBin, "-geoip", "eu", "-config", path).CombinedOutput(); err == nil {
+		t.Errorf("-geoip eu was accepted: %s", out)
 	}
 
 	d := startDaemon(t, cfg)

@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Pin is an operator's override of one backend's health, set at run time
@@ -83,15 +85,22 @@ type Override struct {
 // NoOverride is the state of an address nobody has touched.
 var NoOverride = Override{State: PinAuto, Weight: 100}
 
-// An Override lives in one atomic uint32, so a query reads pin and weight in
-// a single load and never sees half of an update: the pin in the low byte,
-// the weight above it.
-func (o Override) cell() uint32 { return uint32(o.State) | o.Weight<<8 }
+// FullCapacity is the capacity, in percent, of an address nobody reports on.
+const FullCapacity = 100
 
-func overrideOf(v uint32) Override { return Override{State: Pin(v & 0xff), Weight: v >> 8} }
+// Everything set on one address lives in one atomic uint32, so a query reads
+// it in a single load and never sees half of an update: the pin in the low
+// byte, the weight in the two above it, and the reported capacity on top.
+func (o Override) cell(capacity uint32) uint32 {
+	return uint32(o.State) | o.Weight<<8 | capacity<<24
+}
 
-// noOverrideCell is NoOverride.cell().
-const noOverrideCell = uint32(PinAuto) | 100<<8
+func overrideOf(v uint32) Override { return Override{State: Pin(v & 0xff), Weight: v >> 8 & 0xffff} }
+
+func capacityOf(v uint32) uint32 { return v >> 24 }
+
+// noOverrideCell is NoOverride.cell(FullCapacity).
+const noOverrideCell = uint32(PinAuto) | 100<<8 | FullCapacity<<24
 
 func (o Override) valid() error {
 	if int(o.State) >= len(pinNames) {
@@ -111,10 +120,19 @@ func (o Override) valid() error {
 // overrides survive a restart and a SIGUSR2 upgrade. Without a file they
 // live in memory only. Each gslbd instance has its own: an override set on
 // one node is not sent to its peers.
+//
+// Pins also holds the capacity reported for an address, see Report.
 type Pins struct {
-	file  string
-	mu    sync.Mutex
-	cells map[netip.Addr]*atomic.Uint32
+	file   string
+	mu     sync.Mutex
+	cells  map[netip.Addr]*atomic.Uint32
+	leases map[netip.Addr]*lease // addresses reported below full capacity
+}
+
+// lease is how long a report holds.
+type lease struct {
+	until time.Time
+	timer *time.Timer
 }
 
 // OpenPins loads the pin file. A missing file is an empty set. An unreadable
@@ -125,7 +143,7 @@ type Pins struct {
 // string, which is what gslbd 0.1 wrote and what this one still writes for an
 // entry with weight 100, so a rollback can read the file.
 func OpenPins(file string) (*Pins, error) {
-	p := &Pins{file: file, cells: map[netip.Addr]*atomic.Uint32{}}
+	p := &Pins{file: file, cells: map[netip.Addr]*atomic.Uint32{}, leases: map[netip.Addr]*lease{}}
 	if file == "" {
 		return p, nil
 	}
@@ -159,7 +177,7 @@ func OpenPins(file string) (*Pins, error) {
 		if err != nil {
 			return nil, fmt.Errorf("pins file %s: %s: %w", file, k, err)
 		}
-		p.cell(a.Unmap()).Store(o.cell())
+		p.cell(a.Unmap()).Store(o.cell(FullCapacity))
 	}
 	return p, nil
 }
@@ -213,7 +231,7 @@ func (p *Pins) Update(a netip.Addr, f func(Override) Override) error {
 	if err := o.valid(); err != nil {
 		return err
 	}
-	c.Store(o.cell())
+	c.Store(o.cell(capacityOf(old)))
 	if err := p.save(); err != nil {
 		c.Store(old)
 		return err
@@ -230,6 +248,87 @@ func (p *Pins) List() map[string]Override {
 		if o := overrideOf(c.Load()); o != NoOverride {
 			m[a.String()] = o
 		}
+	}
+	return m
+}
+
+// Report sets how much of its weight a backend can serve now, in percent,
+// as told by something that is neither a probe nor an operator: a controller
+// that counts ready pods, or a backend about to stop. It returns the capacity
+// from before.
+//
+// 0 is a veto: the backend is down whatever its probe says, and it comes back
+// if the domain fails open. That is the lame duck state of Google's SRE book,
+// a server that still answers but asks for no new clients. Between 0 and 100
+// it scales the weight, as the capability score of the book's weighted round
+// robin does.
+//
+// The report is a lease. Unless it is renewed within ttl the address goes
+// back to FullCapacity, so a reporter that dies cannot keep a backend out,
+// and the probe decides again. A timer ends the lease, not a clock read in the
+// query path. Reports are not saved: after a restart the reporter's next
+// renewal sets them again.
+func (p *Pins) Report(a netip.Addr, capacity uint32, ttl time.Duration) (before uint32, err error) {
+	if capacity > FullCapacity {
+		return 0, fmt.Errorf("capacity %d%%: at most %d", capacity, FullCapacity)
+	}
+	if ttl <= 0 {
+		return 0, fmt.Errorf("ttl %v: must be positive", ttl)
+	}
+	a = a.Unmap()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	before = p.setCapacity(a, capacity)
+	l := p.leases[a]
+	switch {
+	case capacity == FullCapacity: // the same as no report
+		if l != nil {
+			l.timer.Stop()
+			delete(p.leases, a)
+		}
+	case l == nil:
+		p.leases[a] = &lease{until: time.Now().Add(ttl), timer: time.AfterFunc(ttl, func() { p.lapse(a) })}
+	default:
+		l.until = time.Now().Add(ttl)
+		l.timer.Reset(ttl)
+	}
+	return before, nil
+}
+
+// lapse ends the report on a, unless it was renewed while the timer fired.
+func (p *Pins) lapse(a netip.Addr) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if l := p.leases[a]; l == nil || time.Now().Before(l.until) {
+		return
+	}
+	delete(p.leases, a)
+	before := p.setCapacity(a, FullCapacity)
+	slog.Warn("capacity report expired, it was not renewed in time", "addr", a, "capacity", before)
+}
+
+// setCapacity changes the capacity of a and keeps its override. p.mu is held,
+// so the load and the store are one step.
+func (p *Pins) setCapacity(a netip.Addr, capacity uint32) (before uint32) {
+	c := p.cell(a)
+	old := c.Load()
+	c.Store(overrideOf(old).cell(capacity))
+	return capacityOf(old)
+}
+
+// Report is one report in place, for the API.
+type Report struct {
+	Capacity uint32    `json:"capacity"`
+	Expires  time.Time `json:"expires"`
+}
+
+// Reports returns every address reported below FullCapacity.
+func (p *Pins) Reports() map[string]Report {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m := make(map[string]Report, len(p.leases))
+	for a, l := range p.leases {
+		m[a.String()] = Report{Capacity: capacityOf(p.cells[a].Load()), Expires: l.until}
 	}
 	return m
 }
