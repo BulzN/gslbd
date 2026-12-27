@@ -38,6 +38,9 @@ func load(t *testing.T, c Config) *Filter {
 		c.V4Bits, c.V6Bits = 24, 56
 	}
 	f, err := Load(c)
+	if errors.Is(err, ErrNoProgram) { // make chaos builds it first, or fails
+		t.Skip(err)
+	}
 	if err != nil {
 		// The kernel reports a verifier rejection as EACCES too: that is a
 		// broken program, never a reason to skip.

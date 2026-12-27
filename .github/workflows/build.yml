@@ -1,0 +1,197 @@
+# Builds and signs a release. It is a workflow of its own so that the build is
+# isolated from whatever calls it, which is what SLSA v1 Build Level 3 asks for
+# on GitHub, and so that the certificate in every signature names this file.
+# https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/increase-security-rating
+name: build
+on:
+  workflow_call:
+    outputs:
+      version:
+        value: ${{ jobs.image.outputs.version }}
+      digest:
+        value: ${{ jobs.image.outputs.digest }}
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: ver
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          scripts/changes.sh "$version" > /dev/null # fails now rather than after the push
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/s390x
+          # The sign job attests both, with a signature. BuildKit's own are not signed.
+          provenance: false
+          sbom: false
+          build-args: VERSION=${{ github.ref_name }}
+          # By digest, without a tag. The sign job adds the tags at its end, so
+          # they never name an image that is not signed.
+          outputs: type=image,name=ghcr.io/bulzn/gslbd,push-by-digest=true,name-canonical=true,push=true
+
+  # The tarballs hold the binaries of the image, copied out by digest, so both
+  # are the same build.
+  binaries:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false # other workflows can write it
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Copy the binaries out of the image
+        env:
+          VERSION: ${{ needs.image.outputs.version }}
+          IMAGE: ghcr.io/bulzn/gslbd@${{ needs.image.outputs.digest }}
+        run: scripts/release-files.sh "$IMAGE" "$VERSION" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files
+          path: dist
+          if-no-files-found: error
+
+  # Known vulnerabilities in the dependencies, and for each whether this program
+  # is affected: govulncheck follows the calls to the vulnerable function. In a
+  # job of its own, because it is code of others that need not see the tarballs.
+  vex:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - env:
+          FILE: gslbd_${{ needs.image.outputs.version }}.openvex.json
+        run: |
+          make -s vex > "$FILE"
+          grep -q openvex "$FILE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vex
+          path: "*.openvex.json"
+          if-no-files-found: error
+
+  # The only job that can sign. It runs no code of this repository, so nothing
+  # in the build can get at the identity it signs with.
+  sign:
+    needs: [image, binaries, vex]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # signatures and attestations are stored next to the image
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/bulzn/gslbd@${{ needs.image.outputs.digest }}
+      VERSION: ${{ needs.image.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: files
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vex
+          path: dist
+      - name: Checksums
+        run: cd dist && sha256sum -- *.tar.gz *.json > SHA256SUMS
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Provenance of the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/bulzn/gslbd
+          subject-digest: ${{ needs.image.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false # only for organizations
+      - name: Bill of materials of the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/bulzn/gslbd
+          subject-digest: ${{ needs.image.outputs.digest }}
+          sbom-path: dist/gslbd_${{ needs.image.outputs.version }}_linux_amd64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Provenance of the files
+        id: files
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the image and the checksums
+        env:
+          BUNDLE: ${{ steps.files.outputs.bundle-path }}
+        run: |
+          set -eu
+          cosign sign --yes --recursive "$IMAGE"
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+          cp "$BUNDLE" "dist/gslbd_${VERSION}.intoto.jsonl"
+      - name: Verify, as a user would
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/build.yml@${GITHUB_REF}"
+          issuer=https://token.actions.githubusercontent.com
+          cosign verify "$IMAGE" --certificate-identity "$identity" --certificate-oidc-issuer "$issuer" > /dev/null
+          cosign verify-blob dist/SHA256SUMS --bundle dist/SHA256SUMS.sigstore.json \
+            --certificate-identity "$identity" --certificate-oidc-issuer "$issuer"
+          gh attestation verify "oci://${IMAGE}" --repo "$GITHUB_REPOSITORY" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/build.yml"
+          for f in dist/*.tar.gz; do
+            gh attestation verify "$f" --bundle "dist/gslbd_${VERSION}.intoto.jsonl" \
+              --repo "$GITHUB_REPOSITORY" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/build.yml"
+          done
+          (cd dist && sha256sum -c SHA256SUMS)
+      - name: Name the image, now that it is signed
+        run: |
+          set -eu
+          docker buildx imagetools create -t "ghcr.io/bulzn/gslbd:${VERSION}" -t "ghcr.io/bulzn/gslbd:${VERSION%.*}" "$IMAGE"
+          got=$(docker buildx imagetools inspect "ghcr.io/bulzn/gslbd:${VERSION}" --format '{{.Manifest.Digest}}')
+          test "$got" = "${IMAGE#*@}" # the tag names what was signed, not a copy with another digest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed
+          path: dist
+          if-no-files-found: error

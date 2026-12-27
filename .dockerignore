@@ -3,9 +3,14 @@
 !go.sum
 !cmd/
 !internal/
+internal/xdpfilter/bpf/*.o
+!LICENSE
+!COPYRIGHT
 !examples/
 !deploy/container.yaml
 !scripts
 scripts/*
 !scripts/fips-build.sh
 !scripts/fips-module
+!scripts/bpf-build.sh
+!scripts/notices.sh

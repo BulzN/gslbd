@@ -51,7 +51,7 @@ type Config struct {
 
 // Filter is a loaded (and, after Attach, attached) XDP program.
 type Filter struct {
-	objs   filterObjects
+	objs   loaded
 	link   link.Link
 	frags  bool
 	mu     sync.Mutex
@@ -67,7 +67,7 @@ const xdpHasFrags = 1 << 5
 // Load loads the program and its maps without attaching it. Needs
 // CAP_BPF (and CAP_NET_ADMIN to attach).
 func Load(c Config) (*Filter, error) {
-	spec, err := loadFilter()
+	spec, err := program()
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +173,7 @@ func wall(c Config) time.Time {
 // putSettings writes c to the program's settings, with a fresh wall-clock
 // offset. Call with f.mu held.
 func (f *Filter) putSettings(c Config) error {
-	s := filterSettings{
+	s := settings{
 		PeriodNs:     uint64(float64(time.Second) / c.QueriesPerSecond),
 		BurstNs:      uint64(c.Burst), //nolint:gosec // positive, validated
 		UvBurstNs:    uint64(c.Burst), //nolint:gosec // positive, validated
@@ -213,29 +213,29 @@ func (f *Filter) putSettings(c Config) error {
 func (f *Filter) putExempt(p netip.Prefix) error {
 	if p.Addr().Is4() {
 		a := p.Addr().As4()
-		return f.objs.Exempt4.Put(filterLpm4{Prefixlen: uint32(p.Bits()), Addr: binary.NativeEndian.Uint32(a[:])}, uint8(1)) //nolint:gosec // <= 32
+		return f.objs.Exempt4.Put(lpm4{Prefixlen: uint32(p.Bits()), Addr: binary.NativeEndian.Uint32(a[:])}, uint8(1)) //nolint:gosec // <= 32
 	}
-	return f.objs.Exempt6.Put(filterLpm6{Prefixlen: uint32(p.Bits()), Addr: p.Addr().As16()}, uint8(1)) //nolint:gosec // <= 128
+	return f.objs.Exempt6.Put(lpm6{Prefixlen: uint32(p.Bits()), Addr: p.Addr().As16()}, uint8(1)) //nolint:gosec // <= 128
 }
 
 func (f *Filter) deleteExempt(p netip.Prefix) error {
 	if p.Addr().Is4() {
 		a := p.Addr().As4()
-		return f.objs.Exempt4.Delete(filterLpm4{Prefixlen: uint32(p.Bits()), Addr: binary.NativeEndian.Uint32(a[:])}) //nolint:gosec // <= 32
+		return f.objs.Exempt4.Delete(lpm4{Prefixlen: uint32(p.Bits()), Addr: binary.NativeEndian.Uint32(a[:])}) //nolint:gosec // <= 32
 	}
-	return f.objs.Exempt6.Delete(filterLpm6{Prefixlen: uint32(p.Bits()), Addr: p.Addr().As16()}) //nolint:gosec // <= 128
+	return f.objs.Exempt6.Delete(lpm6{Prefixlen: uint32(p.Bits()), Addr: p.Addr().As16()}) //nolint:gosec // <= 128
 }
 
 // Run executes the program once on a packet (BPF_PROG_TEST_RUN) and
 // returns the XDP verdict. For tests.
 func (f *Filter) Run(pkt []byte) (uint32, error) {
-	return f.objs.DnsFilter.Run(&ebpf.RunOptions{Data: pkt})
+	return f.objs.DNSFilter.Run(&ebpf.RunOptions{Data: pkt})
 }
 
 // Cost runs the program n times on pkt in the kernel and returns the mean
 // time per run, as the kernel measures it, and the last verdict.
 func (f *Filter) Cost(pkt []byte, n int) (time.Duration, uint32, error) {
-	v, d, err := f.objs.DnsFilter.Benchmark(pkt, n, nil)
+	v, d, err := f.objs.DNSFilter.Benchmark(pkt, n, nil)
 	return d, v, err
 }
 

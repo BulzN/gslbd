@@ -12,7 +12,7 @@ DOCKER     := docker run $(RUN_FLAGS) $(TEST_IMAGE)
 PRIV       := docker run --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON --cap-add SYS_ADMIN \
 	--security-opt apparmor=unconfined --device /dev/net/tun $(RUN_FLAGS) $(TEST_IMAGE)
 
-.PHONY: all test lint secrets fuzz bench dst determinism test-image e2e e2e-local loadtest chaos generate corpus image k8s-e2e vuln sbom check
+.PHONY: all test lint secrets fuzz bench dst determinism test-image e2e e2e-local loadtest chaos bpf corpus image k8s-e2e vuln vex sbom check
 
 all: check
 
@@ -20,6 +20,7 @@ all: check
 # overnight. Bump them on purpose.
 GOLANGCI_LINT_VERSION := v2.16.0
 GOVULNCHECK_VERSION   := v1.11.0
+OSV_SCANNER_VERSION   := v2.8.1
 GITLEAKS_VERSION      := v8.30.1
 GOLANGCI_LINT         := $(CURDIR)/.bin/$(GOLANGCI_LINT_VERSION)/golangci-lint
 GITLEAKS              := $(CURDIR)/.bin/gitleaks-$(GITLEAKS_VERSION)/gitleaks
@@ -76,8 +77,11 @@ determinism:
 test-image:
 	docker build -q -t $(TEST_IMAGE) e2e/image >/dev/null
 
+# The compiled XDP program, see bpf below. Make needs this before the rules that use it.
+BPF := $(addprefix internal/xdpfilter/bpf/filter_,el.o eb.o)
+
 # End-to-end suite against the real binary (race-enabled), in Linux.
-e2e: test-image
+e2e: test-image $(BPF)
 	$(DOCKER) go test -count=1 -v ./e2e
 
 # Same, when already on Linux.
@@ -87,13 +91,13 @@ e2e-local:
 # Per-node capacity at zero errors: the E2E load test with an optimised
 # (non-race) binary. Same-host loopback; real capacity needs separate load
 # generators and a real NIC (see README, Capacity).
-loadtest: test-image
+loadtest: test-image $(BPF)
 	$(DOCKER) sh -c 'E2E_NORACE=1 E2E_LOAD_SECONDS=10 go test -count=1 -v -run LoadZeroErrors ./e2e'
 
 # The chaos suite with network faults (tc netem on loopback) and the XDP
 # pre-filter (BPF_PROG_TEST_RUN, attach to lo): needs CAP_NET_ADMIN,
 # CAP_BPF and iproute2, so it runs in a container with those capabilities.
-chaos: test-image
+chaos: test-image $(BPF)
 	$(PRIV) sh -c 'go test -count=1 -v ./internal/xdpfilter ./internal/anycast && go test -count=1 -v -run "Chaos|XDP" ./e2e'
 
 # Regenerate the scapy packet corpus of the XDP filter. The expectations in
@@ -102,9 +106,12 @@ chaos: test-image
 corpus: test-image
 	$(DOCKER) sh -c 'python3 internal/xdpfilter/testdata/corpus.py > internal/xdpfilter/testdata/corpus.jsonl'
 
-# Regenerate the XDP objects (bpf2go) after editing internal/xdpfilter/bpf.
-generate: test-image
-	$(DOCKER) sh -c 'cd internal/xdpfilter && go generate ./...'
+# The XDP program, for both byte orders, from its C source. The objects are not
+# committed, because nobody can review a binary. The Dockerfile has the same
+# command for a release.
+bpf: $(BPF)
+internal/xdpfilter/bpf/filter_%.o: internal/xdpfilter/bpf/filter.c | test-image
+	$(DOCKER) sh scripts/bpf-build.sh $* $@
 
 # OCI image (Red Hat hardened static base, FIPS module, non-root, pinned digests).
 # The index covers the platforms those bases publish: amd64, arm64, s390x.
@@ -146,9 +153,20 @@ sbom: image
 k8s-e2e:
 	./scripts/kind-e2e.sh
 
-# Known vulnerabilities in the dependency graph and the standard library.
+# Dependencies, by the policy in CONTRIBUTING.md. govulncheck fails on a known
+# vulnerability that the code can reach. osv-scanner fails on any, reachable or
+# not, on a module reported as malicious (OpenSSF malicious-packages), and on a
+# license that is not in the list. An exception goes into osv-scanner.toml, with
+# its reason.
+LICENSES := MIT,BSD-2-Clause,BSD-3-Clause,ISC,Apache-2.0
 vuln:
 	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
+	go run github.com/google/osv-scanner/v2/cmd/osv-scanner@$(OSV_SCANNER_VERSION) scan source --licenses="$(LICENSES)" -L go.mod
+
+# OpenVEX: the known vulnerabilities in the dependencies, and whether gslbd is
+# affected. No entries: none is known.
+vex:
+	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) -format openvex ./cmd/gslbd
 
 # Everything a change must pass before it counts as done.
 check: lint secrets vuln test dst e2e chaos k8s-e2e

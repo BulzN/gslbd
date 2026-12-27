@@ -10,3 +10,5 @@
 .DS_Store
 __pycache__/
 *.pyc
+# the compiled XDP program: make bpf
+/internal/xdpfilter/bpf/*.o
