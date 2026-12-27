@@ -61,7 +61,7 @@ The order is that of the harm, times how easy it is.
 |---|---|---|---|
 | **A flood of queries** uses up CPU or bandwidth | XDP drops by source network before the kernel spends memory. Queries that waited too long are shed. Anycast spreads the load | `TestXDPFloodFilter`, `TestChaosRandomSubdomainFlood` | A flood larger than the link |
 | **Expensive queries**: with DNSSEC, `affinity: client` and several answers, each new client subnet costs a signature | They wait in a line of their own, bounded, behind all others. No lock. Their cache is separate | `TestSigningWaits`, `TestAddrSigsAreNotSerialised`, `TestClientSigsAreApart` | They can still use every CPU cycle that is left, and crowd out others who need a new signature (section 5). The XDP filter limits them by source |
-| **Crafted packets** crash the server or corrupt memory | Go checks bounds. `unsafe` is in one file. The parser is fuzzed and follows no compression pointers | `FuzzHandle`, `TestAnomalousMessages`, `TestHostileInput` | A bug in the Go runtime or the kernel |
+| **Crafted packets** crash the server or corrupt memory | Go checks bounds. `unsafe` is in two files. The parser is fuzzed and follows no compression pointers | `FuzzHandle`, `TestAnomalousMessages`, `TestHostileInput`, `TestBypassFrames` | A bug in the Go runtime or the kernel |
 | **One client harms the answers of others** in the same batch | A refused reply is skipped, not the rest. Port 0 is dropped | `TestRefusedReply`, `TestSendAfterRefusal` | None known. This happened up to v0.3.0 |
 | **Reflection**: forged queries aim the answers at a victim | Response rate limiting, truncation to TCP, small answers, DNS cookies, an optional size limit without a cookie | `TestChaosReflectionAttack`, `TestRateLimit`, `TestUDPSizeWithoutCookie` | A single answer per query stays possible, and with DNSSEC it is larger than the query |
 | **TCP connections** are held open, or kept busy | Limits in total and for each source, and an idle timeout that only complete messages reset. New signatures for TCP are made one at a time | `TestChaosTCPExhaustion`, `TestChaosFDExhaustion` | Many sources at the total limit. A busy connection slows UDP down (section 5) |
@@ -83,7 +83,8 @@ These places decide whether the above holds. A change to them deserves the close
 | Code | Because |
 |---|---|
 | `internal/dnsserver/wire.go` | Parses bytes from anyone |
-| `internal/dnsserver/udp_linux.go`, `readers_linux.go`, `waiting_linux.go` | The only `unsafe`, and the fairness between clients |
+| `internal/dnsserver/udp_linux.go`, `readers_linux.go`, `waiting_linux.go` | `unsafe`, and the fairness between clients |
+| `internal/dnsserver/xsk_linux.go`, `bypass_linux.go` | `unsafe`, memory shared with the kernel, and frames from anyone |
 | `internal/dnssec/zone.go` | Signs, and caches what clients ask for |
 | `internal/dnsserver/cookie.go`, `internal/rrl` | Decide who is believed and who is limited |
 | `internal/admin/admin.go`, `auth.go`, `shared.go` | Decide who may steer traffic |
@@ -105,6 +106,7 @@ These places decide whether the above holds. A change to them deserves the close
 5. **TCP is not limited by rate.** One source with its 25 connections, asking as fast as it can
    (600,000/s on loopback), used up 2 CPUs and raised the median of UDP answers from 1 to
    14 ms. None was lost. `dns.max_tcp_conns_per_source` lowers it.
-6. **XDP needs capabilities** that a restricted pod does not have.
+6. **XDP needs capabilities** that a restricted pod does not have. With `xdp.bypass` the firewall of the host
+   does not see the queries that take the bypass ([xdp.md](xdp.md#10-the-bypass)). It is off by default.
 7. **Nobody outside the project has reviewed the code,** and one person maintains it
    ([MAINTAINERS.md](../MAINTAINERS.md)).

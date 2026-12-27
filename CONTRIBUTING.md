@@ -34,7 +34,7 @@ are in [Dockerfile](Dockerfile) and [e2e/image/Dockerfile](e2e/image/Dockerfile)
 - **Evidence.** A claim in the documentation needs a test, a measurement or a reference.
 - **Style.** `gofmt` and the linters in [.golangci.yml](.golangci.yml) decide about
   Go. Comments say why, not what. Documents use plain sentences. `unsafe` stays in the
-  one file that has it.
+  two files that have it.
 - **The license line.** New files carry `SPDX-License-Identifier: AGPL-3.0-or-later`.
 - **The changelog.** What a user notices goes into [CHANGELOG.md](CHANGELOG.md).
 
@@ -89,11 +89,11 @@ file says the same. No release is made with an open finding.
 
 ## Findings of static analysis
 
-`golangci-lint` (with gosec) and CodeQL run on every pull request. Any finding blocks the
-change, whatever its severity. It is fixed, or it is a false alarm, and then a `//nolint` with
+`golangci-lint` (with gosec) and CodeQL run on every pull request. Any finding of
+`golangci-lint` blocks the change, whatever its severity. It is fixed, or it is a false alarm, and then a `//nolint` with
 the name of the rule and the reason stays at that line. A rule that is off for the
-whole project has its reason in [.golangci.yml](.golangci.yml). No release is made with an
-open finding.
+whole project has its reason in [.golangci.yml](.golangci.yml). GitHub does not block a
+change for a finding of CodeQL. The maintainer reads each one, and fixes it or closes it with the reason.
 
 ## Your rights in what you send
 
