@@ -82,7 +82,23 @@ func (s *Server) serveUDP(g *readers, i int, w *worker, pktinfo bool) {
 	control := pktinfo || stamps
 	b := newBatch()
 	defer runtime.KeepAlive(b)
-	for !s.closing.Load() {
+	var direct *bypass // the one that r.wait has
+	for turn := 0; !s.closing.Load(); turn++ {
+		if by := r.bypass.Load(); by != nil {
+			if by != direct {
+				direct, r.wait = by, r.wait[:2]
+				for _, x := range by.xs {
+					r.wait = append(r.wait, unix.PollFd{Fd: int32(x.fd), Events: unix.POLLIN}) //nolint:gosec // a file descriptor
+				}
+			}
+			if by.stop.Load() {
+				by.finish(w)
+				direct, r.wait = nil, r.wait[:2]
+				r.bypass.Store(nil)
+			} else if by.serve(w) && turn%16 != 0 {
+				continue // look at the socket now and then, it gets the odd packet
+			}
+		}
 		for i := range b.in {
 			b.in[i].hdr.Namelen = uint32(unsafe.Sizeof(b.names[i]))
 			if control {
@@ -99,6 +115,9 @@ func (s *Server) serveUDP(g *readers, i int, w *worker, pktinfo bool) {
 			w.answerBatch(b, n, stamps, pktinfo, nil)
 			w.st.send(g, i, b.out[:b.replies])
 		}
+	}
+	if by := r.bypass.Load(); by != nil {
+		by.finish(w)
 	}
 	for g.waiting.take(b) > 0 { // these are not in the socket any more
 		w.answerBatch(b, 1, stamps, pktinfo, nil)

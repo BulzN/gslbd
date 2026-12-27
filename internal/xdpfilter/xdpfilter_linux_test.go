@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cilium/ebpf/link"
 	"golang.org/x/sys/unix"
 )
 
@@ -122,4 +123,65 @@ func TestAttachRetriesWithoutFrags(t *testing.T) {
 	if !strings.Contains(err.Error(), "fragment-aware") {
 		t.Fatalf("the error does not show that the retry ran: %v", err)
 	}
+}
+
+// TestAttachmentPassesOn hands an attached filter's place to the next one, and
+// back to the first, as a failed upgrade does.
+func TestAttachmentPassesOn(t *testing.T) {
+	cfg := Config{Interface: "lo", Mode: "generic", QueriesPerSecond: 10, Burst: 1e9, V4Bits: 24, V6Bits: 56, Ports: []uint16{53}}
+	attach := func(from *Filter, mode string) *Filter {
+		t.Helper()
+		c := cfg
+		c.Mode = mode
+		if from != nil {
+			a, err := from.Attachment()
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Old = a
+		}
+		f, err := Attach(c)
+		if errors.Is(err, ErrNoProgram) || errors.Is(err, os.ErrPermission) {
+			t.Skip(err)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	place := func(f *Filter) link.ID { // checks that f's program is the one that runs
+		t.Helper()
+		at, err := f.link.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prog, err := f.objs.DNSFilter.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id, _ := prog.ID(); id != at.Program || at.XDP().Ifindex == 0 {
+			t.Fatalf("program %d is attached to interface %d, want %d", at.Program, at.XDP().Ifindex, id)
+		}
+		return at.ID
+	}
+	first := attach(nil, "generic")
+	next := attach(first, "generic")
+	at, err := first.link.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at.ID != place(next) {
+		t.Error("the second filter has a place of its own")
+	}
+	_ = next.Close() // it died before it was ready
+	again := attach(first, "generic")
+	_ = first.Close()
+	was := place(again)
+	other := attach(again, "auto") // lo has no native mode, so this is generic too
+	if place(other) == was {
+		t.Error("another mode took over the place")
+	}
+	_ = again.Close()
+	place(other)
+	_ = other.Close()
 }

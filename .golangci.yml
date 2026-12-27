@@ -16,8 +16,8 @@ linters:
     rules:
       - path: _test\.go
         linters: [noctx, gosec, errcheck, prealloc, bodyclose]
-      # unsafe is confined to this one file: the kernel ABI for recvmmsg and
-      # sendmmsg. Audited. Keep it out of every other file.
-      - path: internal/dnsserver/udp_linux\.go
+      # unsafe is confined to these two files: the kernel ABI for recvmmsg and
+      # sendmmsg, and for AF_XDP. Audited. Keep it out of every other file.
+      - path: internal/dnsserver/(udp|xsk)_linux\.go
         linters: [gosec]
         text: G103

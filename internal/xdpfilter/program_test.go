@@ -28,6 +28,7 @@ func TestLayout(t *testing.T) {
 		{spec.Maps["settings_map"].Value, settings{}},
 		{spec.Maps["exempt4"].Key, lpm4{}},
 		{spec.Maps["exempt6"].Key, lpm6{}},
+		{spec.Maps["own"].Key, addrPort{}},
 	} {
 		s, ok := btf.As[*btf.Struct](c.c)
 		if !ok {

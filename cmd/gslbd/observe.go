@@ -135,11 +135,49 @@ type cookieSecrets struct {
 func xdpConfig(cfg *config.Config, sec *cookieSecrets) xdpfilter.Config {
 	ports, _ := cfg.DNSPorts() // validated at load
 	x := cfg.XDP
+	var listen []netip.AddrPort
+	for _, l := range cfg.Listen.DNS {
+		if a, err := net.ResolveUDPAddr("udp", l); err == nil {
+			ip, _ := netip.AddrFromSlice(a.IP) // none: every address
+			if !ip.IsValid() {
+				ip = netip.IPv6Unspecified()
+			}
+			listen = append(listen, netip.AddrPortFrom(ip.Unmap(), uint16(a.Port))) //nolint:gosec // a port
+		}
+	}
 	return xdpfilter.Config{
 		Interface: x.Interface, Mode: x.Mode, QueriesPerSecond: x.QueriesPerSecond, Burst: x.Burst.D(),
 		V4Bits: x.IPv4Prefix, V6Bits: x.IPv6Prefix, Entries: x.TableSize, Exempt: x.ExemptPrefixes, Ports: ports,
 		Cookies: true, Secret: sec.cur, PrevSecret: sec.prev, HasPrev: sec.hasPrev, UnverifiedPerCPU: x.UnverifiedPerCPU,
+		Bypass: x.Bypass, Listen: listen,
 	}
+}
+
+// attachXDP starts the filter and, if wanted, the way around the kernel's
+// network stack for the queries that pass it. old is what an earlier filter
+// has left attached, or nil.
+func (d *daemon) attachXDP(cfg *config.Config, dns *dnsserver.Server, old *xdpfilter.Attachment) error {
+	c := xdpConfig(cfg, &d.secrets)
+	c.Old = old
+	f, err := xdpfilter.Attach(c)
+	if err != nil {
+		return err
+	}
+	d.log.Info("xdp pre-filter attached", "interface", cfg.XDP.Interface, "mode", cfg.XDP.Mode,
+		"queries_per_second_per_network", cfg.XDP.QueriesPerSecond,
+		"unverified_queries_per_second_per_cpu", cfg.XDP.UnverifiedPerCPU, "fragment_aware", f.Frags())
+	if cfg.XDP.Bypass {
+		ifindex, queues := f.Queues()
+		zeroCopy, err := dns.StartBypass(ifindex, queues, f.SetSocket)
+		if err != nil {
+			_ = f.Close()
+			dns.StopBypass()
+			return fmt.Errorf("bypass: %w", err)
+		}
+		d.log.Info("xdp bypass on: the firewall and tcpdump of this host do not see the queries it takes", "interface", cfg.XDP.Interface, "queues", queues, "zero_copy", zeroCopy)
+	}
+	d.xdp.Store(f)
+	return nil
 }
 
 // cookieSecret decodes dns.cookie_secret (32 hex digits) or draws a random

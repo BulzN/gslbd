@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 
@@ -44,9 +45,27 @@ type Config struct {
 	// WallClock replaces time.Now for cookie timestamps (tests).
 	WallClock func() time.Time
 
+	// Bypass hands queries for Listen to the sockets given to SetSocket. An
+	// unspecified address stands for every address of the host.
+	Bypass bool
+	Listen []netip.AddrPort
+
+	// Old is the attachment of the process before this one, or nil. If it is on
+	// the same interface, Attach replaces its program and nothing else. A
+	// driver starts its queues again when a first program comes or the last one
+	// goes, and loses what is in them.
+	Old *Attachment
+
 	// noFrags loads the program without the multi-buffer flag. Attach sets
 	// it for itself when a driver refuses the fragment-aware program.
 	noFrags bool
+}
+
+// Attachment is the hold of an attached filter on its interface. The program
+// stays attached while any process has it.
+type Attachment struct {
+	File *os.File
+	Mode string
 }
 
 // Filter is a loaded (and, after Attach, attached) XDP program.
@@ -57,6 +76,9 @@ type Filter struct {
 	mu     sync.Mutex
 	cfg    Config
 	exempt map[netip.Prefix]bool
+	own    map[addrPort]bool
+	queues int // receive queues of the interface
+	index  int // of the interface
 	stop   chan struct{}
 	done   chan struct{}
 }
@@ -74,7 +96,12 @@ func Load(c Config) (*Filter, error) {
 	if c.Entries > 0 {
 		spec.Maps["tat"].MaxEntries = uint32(c.Entries) //nolint:gosec // validated
 	}
-	f := &Filter{exempt: map[netip.Prefix]bool{}, stop: make(chan struct{}), done: make(chan struct{})}
+	queues := 1
+	if c.Bypass {
+		queues = max(1, receiveQueues(c.Interface))
+	}
+	spec.Maps["xsks"].MaxEntries = uint32(queues) //nolint:gosec // small and positive
+	f := &Filter{queues: queues, own: map[addrPort]bool{}, exempt: map[netip.Prefix]bool{}, stop: make(chan struct{}), done: make(chan struct{})}
 	prog := spec.Programs["dns_filter"]
 	if c.noFrags {
 		prog.Flags &^= xdpHasFrags
@@ -115,6 +142,7 @@ func (f *Filter) keepClock() {
 		case <-t.C:
 			f.mu.Lock()
 			_ = f.putSettings(f.cfg)
+			_ = f.putOwn(f.cfg) // an address may have come or gone
 			f.mu.Unlock()
 		}
 	}
@@ -139,6 +167,9 @@ func (f *Filter) Update(c Config) error {
 		c.L3 = f.cfg.L3 // a property of the attached interface
 	}
 	if err := f.putSettings(c); err != nil {
+		return err
+	}
+	if err := f.putOwn(c); err != nil {
 		return err
 	}
 	f.cfg = c
@@ -196,6 +227,9 @@ func (f *Filter) putSettings(c Config) error {
 	if c.L3 {
 		s.L3 = 1
 	}
+	if c.Bypass {
+		s.Bypass = 1
+	}
 	// The IPv6 prefix as two 64-bit masks, in memory (network) order, so the
 	// program masks an address with two loads and two ANDs.
 	var m6 [16]byte
@@ -208,6 +242,66 @@ func (f *Filter) putSettings(c Config) error {
 		s.Ports[i] = binary.NativeEndian.Uint16(binary.BigEndian.AppendUint16(nil, p))
 	}
 	return f.objs.SettingsMap.Put(uint32(0), s)
+}
+
+// putOwn makes the program's list of addresses equal to c.Listen. Call with
+// f.mu held.
+func (f *Filter) putOwn(c Config) error {
+	want := map[addrPort]bool{}
+	if c.Bypass {
+		for _, l := range c.Listen {
+			hosts := []netip.Addr{l.Addr()}
+			if l.Addr().IsUnspecified() {
+				hosts = hostAddrs(l.Addr().Is4())
+			}
+			for _, a := range hosts {
+				want[addrPort{Addr: a.As16(), Port: [2]uint8(binary.BigEndian.AppendUint16(nil, l.Port()))}] = true
+			}
+		}
+	}
+	for k := range want {
+		if !f.own[k] {
+			if err := f.objs.Own.Put(k, uint8(1)); err != nil {
+				return fmt.Errorf("xdp: listen address: %w", err)
+			}
+		}
+	}
+	for k := range f.own {
+		if !want[k] {
+			_ = f.objs.Own.Delete(k)
+		}
+	}
+	f.own = want
+	return nil
+}
+
+// hostAddrs lists the unicast addresses of this host.
+func hostAddrs(only4 bool) []netip.Addr {
+	addrs, _ := net.InterfaceAddrs()
+	var out []netip.Addr
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(n.IP); ok && (ip.Unmap().Is4() || !only4) {
+				out = append(out, ip.Unmap())
+			}
+		}
+	}
+	return out
+}
+
+// Queues returns the index of the interface and how many receive queues it has.
+func (f *Filter) Queues() (ifindex, queues int) { return f.index, f.queues }
+
+// SetSocket gives the queries of one receive queue to an AF_XDP socket.
+func (f *Filter) SetSocket(queue, fd int) error {
+	return f.objs.Xsks.Put(uint32(queue), uint32(fd)) //nolint:gosec // both small and not negative
+}
+
+// NoSockets sends all queries to the kernel's network stack again.
+func (f *Filter) NoSockets() {
+	for q := range f.queues {
+		_ = f.objs.Xsks.Delete(uint32(q)) //nolint:gosec // small and not negative
+	}
 }
 
 func (f *Filter) putExempt(p netip.Prefix) error {

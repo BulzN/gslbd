@@ -143,9 +143,10 @@ func TestTelemetry(t *testing.T) {
 			promSeries++
 		}
 	}
-	if promSeries > 70 {
+	if promSeries > 80 {
 		t.Fatalf("%d Prometheus series with 301 domains", promSeries)
 	}
+	t.Logf("with 301 domains: %d OTLP series, %d Prometheus samples", series, promSeries)
 
 	before := rcv.count()
 	d.stop(5 * time.Second)

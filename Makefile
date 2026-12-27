@@ -90,7 +90,7 @@ e2e-local:
 
 # Per-node capacity at zero errors: the E2E load test with an optimised
 # (non-race) binary. Same-host loopback; real capacity needs separate load
-# generators and a real NIC (see README, Capacity).
+# generators and a real NIC (see docs/measurements.md).
 loadtest: test-image $(BPF)
 	$(DOCKER) sh -c 'E2E_NORACE=1 E2E_LOAD_SECONDS=10 go test -count=1 -v -run LoadZeroErrors ./e2e'
 

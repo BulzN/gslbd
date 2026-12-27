@@ -94,15 +94,25 @@ type word struct {
 
 type reader struct {
 	fd     int
-	wake   int  // an eventfd: ends the wait for a query
-	cpu    int  // the CPU this reader stays on, -1: any
-	full   bool // the last batch from its own socket was full; only its goroutine uses it
-	spare  int  // the socket that send took last when its own was full; the same
-	wait   [2]unix.PollFd
+	wake   int           // an eventfd: ends the wait for a query
+	cpu    int           // the CPU this reader stays on, -1: any
+	full   bool          // the last batch from its own socket was full; only its goroutine uses it
+	spare  int           // the socket that send took last when its own was full; the same
+	wait   []unix.PollFd // its socket, wake and the bypass
 	helped *atomic.Uint64
+	bypass atomic.Pointer[bypass] // nil: none. Only its goroutine sets it back to nil
 	_      [128]byte
 	idle   atomic.Bool // written by others, so not on the line above
 	_      [127]byte
+}
+
+// bypass is what a reader needs to answer past the kernel's network stack.
+type bypass struct {
+	xs    []*xsk
+	more  bool // queries wait for a new signature, which no packet will announce
+	retry bool // replies wait for room in the network card
+	stop  atomic.Bool
+	gone  chan struct{} // closed when the sockets are
 }
 
 // newReaders prepares perSocket readers for every socket of one address. With
@@ -119,7 +129,7 @@ func newReaders(socks []*UDPSocket, perSocket int) (g *readers, steered bool, er
 				g.close()
 				return nil, false, err
 			}
-			g.all = append(g.all, &reader{fd: u.fd, wake: ev, cpu: -1, wait: [2]unix.PollFd{
+			g.all = append(g.all, &reader{fd: u.fd, wake: ev, cpu: -1, wait: []unix.PollFd{
 				{Fd: int32(u.fd), Events: unix.POLLIN}, //nolint:gosec // a file descriptor
 				{Fd: int32(ev), Events: unix.POLLIN},   //nolint:gosec // a file descriptor
 			}})
@@ -189,7 +199,8 @@ func (g *readers) next(i int, in []mmsghdr) int {
 	if j := g.findBehind(i); j >= 0 {
 		return g.help(i, j, in)
 	}
-	if g.waiting.n.Load() > 0 {
+	by := r.bypass.Load()
+	if g.waiting.n.Load() > 0 || by != nil && by.more {
 		return 0
 	}
 	r.idle.Store(true)
@@ -197,7 +208,11 @@ func (g *readers) next(i int, in []mmsghdr) int {
 	// this one is idle. A signal from then on stays in the eventfd, so none is
 	// lost, and neither is one from Close.
 	if g.findBehind(i) < 0 && g.waiting.n.Load() == 0 {
-		_, _ = unix.Ppoll(r.wait[:], nil, nil)
+		var timeout *unix.Timespec
+		if by != nil && by.retry {
+			by.retry, timeout = false, &unix.Timespec{Nsec: 100_000}
+		}
+		_, _ = unix.Ppoll(r.wait, timeout, nil)
 		if r.wait[1].Revents != 0 {
 			var count [8]byte
 			_, _ = unix.Read(r.wake, count[:])
