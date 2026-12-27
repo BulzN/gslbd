@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -83,7 +84,12 @@ type daemon struct {
 	waitErr error
 }
 
-// freePort returns a port free for both UDP and TCP on ip.
+// given has the ports that freePort has returned. The kernel may offer a port
+// again as soon as it is closed, and then the DNS and the admin address of a
+// gslbd would be the same (1 in 43,000 pairs).
+var given sync.Map
+
+// freePort returns a port free for both UDP and TCP on ip, a new one each time.
 func freePort(t *testing.T, ip string) int {
 	t.Helper()
 	for range 50 {
@@ -94,8 +100,11 @@ func freePort(t *testing.T, ip string) int {
 		port := u.LocalAddr().(*net.UDPAddr).Port
 		l, err := net.Listen("tcp", net.JoinHostPort(ip, fmt.Sprint(port)))
 		_ = u.Close()
-		if err == nil {
-			_ = l.Close()
+		if err != nil {
+			continue
+		}
+		_ = l.Close()
+		if _, again := given.LoadOrStore(port, true); !again {
 			return port
 		}
 	}
