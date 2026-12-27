@@ -138,8 +138,9 @@ TTLs put a floor on DNS failover. Anycast moves the servers themselves.
 Floods are limited twice. Response Rate Limiting uses one GCRA table
 shared by every core, because splitting the table N ways dropped
 legitimate queries. An XDP program can drop a flood in the driver, before
-the socket buffer exists. Neither of those is a substitute for a real NIC
-measurement, which this repository still does not have.
+the socket buffer exists. Query load and the filter were measured on a
+physical NIC (see [Capacity](#capacity-1-billion-queriess-with-0-errors)).
+A flood at line rate was not.
 
 ## Inventory of what the tree does
 
@@ -327,7 +328,9 @@ and the legitimate network lost 5 of 26. On a real NIC the same thing shows
 up as RX ring overflows (`rx_missed`). Filtering capacity is the number of
 receive queues × the per-core XDP rate. The XDP paper measured 24 Mpps per
 core for a bare drop on a 100G NIC [40]. This program parses headers and
-does two map lookups per packet, so expect less. It hasn't been measured. A flood beyond that needs more
+does two map lookups per packet, so expect less. Its own cost was measured at
+50 ns per dropped packet (Xeon 8375C, `docs/xdp.md` section 9.1), its drop rate
+on a NIC was not. A flood beyond that needs more
 queues and cores, or scrubbing upstream (anycast spreading it, the provider).
 The test uses one sender in native mode because a sender spends more per
 packet than the receiving queue, so it can't overflow the queue on any CPU.
@@ -335,10 +338,12 @@ The test records packets lost before XDP and prints them on failure.
 
 Native mode on a veth is a real driver hook, but veth's copy makes it
 pessimistic. A physical NIC runs XDP on its DMA pages before any socket
-buffer exists. One candidate host was inspected and not used. Its only
-physical NIC carried the default route and the SSH session, with a single
-RX queue. XDP was not attached, and no flood was sent. There is still no
-physical-NIC capacity number.
+buffer exists. On a physical NIC (`ena`) the filter attached in native mode,
+passed exactly its budget of 300 out of 15,000 queries, and cost legitimate
+queries about 3% of capacity. The rate at which a physical NIC drops a flood
+is still not measured, because AWS forbids floods from its instances. See
+[docs/xdp.md](docs/xdp.md), section 9.1. At its default settings that NIC
+refuses native XDP, section 3.2 says what to change.
 
 The shipping binary is `GOAMD64=v1`, set in `scripts/fips-build.sh`. That
 baseline runs on every amd64, including hosts with no AVX. Go does not
@@ -565,18 +570,37 @@ restating before anyone builds for it.
 - 1.18M q/s on one saturated core
 
 Loopback flatters the per-core figure, there's no NIC driver, no IRQs and no
-DMA. On real hardware, XDP-accelerated Knot DNS was reported at about
-190–220K q/s per core·GHz. The plan below therefore assumes **~650K q/s per
-core** with the kernel stack, until a real-NIC measurement replaces it.
+DMA.
+
+**What one node is measured at, on a physical NIC.** The server was an AWS
+`c6in.xlarge` (Xeon 8375C, 2 cores, 4 threads, `ena`, kernel 7.0). dnsperf ran
+on a second machine in the same placement group, with 2,000 queries in flight
+from 256 sockets, for 6 s per run. Response rate limiting was off, because one
+client network sent everything. The answers were plain, one A record, no
+DNSSEC. No query was lost in any run, and no AWS allowance counter moved.
+
+| Server | Queries/s | Runs |
+|---|---|---|
+| One core (2 threads), 99% busy | **313K** | 313K, 313K |
+| Two cores | 625K | 604–637K, 5 runs |
+| Two cores, 2 NIC queues, no filter | 667K | 666K, 666K, 670K |
+| The same with the XDP filter, native mode | 645K (−3%) | 641K, 646K, 649K |
+| The same with the XDP filter, generic mode | 617K (−8%) | 614K, 615K, 621K |
+
+With two cores the load generator was at 91% CPU, so those rows are lower
+bounds. The one-core row is limited by the server. It is about a quarter of
+the loopback figure, which came from another CPU, and half of the 650K per
+core that this plan assumed before the measurement. The plan below uses
+**313K q/s per core** with the kernel stack.
 
 | For 1B q/s | Estimate |
 |---|---|
-| Cores at 100% | ~1,540 |
-| Cores at 50% utilisation (survive losing a PoP, absorb bursts) | ~3,100 |
-| Servers | ~50 × 64-core. ~80 with N+1 across 20 PoPs |
+| Cores at 100% | ~3,200 |
+| Cores at 50% utilisation (survive losing a PoP, absorb bursts) | ~6,400 |
+| Servers | ~100 × 64-core. ~160 with N+1 across 20 PoPs |
 | Packets | 2 Gpps (1B in, 1B out) |
 | Bandwidth (~136 B query and ~166 B reply on the wire) | ~1.1 Tbps in, ~1.3 Tbps out |
-| Per server at 80 servers | 12.5M q/s and ~17 Gbps out, 2×25G or 100G NICs with RSS |
+| Per server at 160 servers | 6.3M q/s and ~8 Gbps out, 2×25G NICs with RSS |
 
 The software allows it, because nodes share nothing in the query path, each
 holds the full snapshot and its own health, so capacity scales linearly with
@@ -598,9 +622,10 @@ Three corrections to the requirement.
    share of measured capacity. Internet paths drop UDP packets no matter what.
    resolvers retry. `TestLoadZeroErrors` enforces exactly this definition per
    node.
-3. **Nothing above one machine is proven here.** The next measurement needs a
-   bare-metal Linux server with a 100G NIC and dnsperf running on separate
-   machines, to find q/s per core at zero drops. To go beyond that, in order.
+3. **Nothing above two cores is proven on a NIC.** The per-core figure is
+   assumed to hold on 64 cores, and it was measured on two. The next
+   measurement needs a many-core server and several dnsperf machines. To go
+   beyond that, in order.
    1. Match NIC RSS queues and IRQ affinity to the per-core sockets.
    2. Pin flows to the CPU of their NIC queue with a reuseport BPF program.
    3. AF_XDP. The I/O path is 85% of CPU, so this is the big multiplier, and
@@ -1569,10 +1594,10 @@ exists.
    probe. It is deliberately small: no configuration editor (the file is
    the source of truth, reviewed like code), no query log view yet. A page
    holds about 200 backends.
-7. **Real-hardware capacity test** (see Capacity), with a USL fit. Native
-   XDP is tested on a veth pair (`TestXDPFloodFilter`). A host whose only
-   physical NIC is the SSH uplink cannot be the measurement machine. A
-   second host, or a second NIC, is still required.
+7. **Real-hardware capacity test.** Done for one and two cores, with and
+   without the XDP filter (see Capacity). Still missing are a many-core
+   server, for a USL fit, and a flood at line rate, which needs hardware
+   whose owner allows it. AWS does not.
 8. Smaller items.
    - a dnstap exporter for the query log. Done, see dnstap under the query
      log.

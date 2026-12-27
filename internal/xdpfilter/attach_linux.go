@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/cilium/ebpf/link"
 )
@@ -53,8 +54,7 @@ func Attach(c Config) (*Filter, error) {
 	// multi-buffer support. Most drivers took it only in 5.18+ and some
 	// still lack it, and nobody asked for the flag, so retry once without
 	// it. A non-frags program is accepted on the same interface as long as
-	// the MTU fits one buffer; at jumbo MTU the kernel then refuses it, with
-	// an error that says so, and that error is what the operator needs.
+	// the MTU fits one buffer.
 	_ = f.Close()
 	c.noFrags = true
 	if f, err = Load(c); err != nil {
@@ -62,10 +62,19 @@ func Attach(c Config) (*Filter, error) {
 	}
 	if err := f.attach(iface.Index, flags); err != nil {
 		_ = f.Close()
+		if c.Mode != "generic" && errors.Is(err, syscall.EINVAL) {
+			err = fmt.Errorf("%w (%s)", err, refusedHint)
+		}
 		return nil, fmt.Errorf("attach XDP to %s (needs CAP_NET_ADMIN; with the fragment-aware program: %w): %w", c.Interface, first, err)
 	}
 	return f, nil
 }
+
+// refusedHint: a driver that has XDP but not for this NIC's settings answers
+// with a bare EINVAL, its reason goes only to the kernel log, and the kernel
+// does not fall back to generic mode. AWS's ena does this at its default
+// jumbo MTU, and with more than half of its queues in use.
+const refusedHint = "the driver refused it and the reason is in the kernel log (dmesg); usual causes: the MTU is too large for XDP (ip link set mtu), or too many queues are in use (ethtool -L); mode: generic works without either change, at a higher cost per packet"
 
 func (f *Filter) attach(ifindex int, flags link.XDPAttachFlags) (err error) {
 	f.link, err = link.AttachXDP(link.XDPOptions{Program: f.objs.DnsFilter, Interface: ifindex, Flags: flags})
