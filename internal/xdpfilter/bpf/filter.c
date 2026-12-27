@@ -31,6 +31,12 @@
 //      per network in an LRU hash, updated with compare-and-swap, so the
 //      budget is exact across CPUs.
 //
+// With xdp.bypass, a query that passes goes straight to the reader thread of its
+// receive queue through an AF_XDP socket, and the kernel's network stack never
+// sees it. Whatever is not a plain query for an address gslbd listens on (a
+// fragment, a VLAN tag, IP options, a frame longer than 1514 bytes) takes the
+// normal path, and so does everything when nobody listens on that queue.
+//
 // All other traffic passes untouched. Frames may carry up to two VLAN tags;
 // on an L3 interface the packet starts at the IP header. The program is
 // fragment-aware (xdp.frags): it reads only the first buffer, so drivers
@@ -65,7 +71,7 @@ struct settings {
 	__u8 l3;              // 1: no link-layer header (the packet starts at IP)
 	__u8 cookies;         // 1: check cookies
 	__u8 has_prev;        // 1: pk0/pk1 hold a previous secret to also try
-	__u8 pad8;
+	__u8 bypass;          // 1: hand queries to the AF_XDP sockets in xsks
 	__u16 ports[4];       // DNS ports, network byte order; 0: unused
 	__u16 pad;
 };
@@ -142,6 +148,28 @@ struct {
 	__type(key, __u32);
 	__type(value, __u64);
 } stats SEC(".maps");
+
+// What gslbd listens on. IPv4 addresses are v4-mapped.
+struct addr_port {
+	__u8 addr[16];
+	__u16 port; // network byte order
+	__u16 pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct addr_port);
+	__type(value, __u8);
+} own SEC(".maps");
+
+// The AF_XDP socket of each receive queue.
+struct {
+	__uint(type, BPF_MAP_TYPE_XSKMAP);
+	__uint(max_entries, 1); // resized by the loader
+	__type(key, __u32);
+	__type(value, __u32);
+} xsks SEC(".maps");
 
 static __always_inline void count(__u32 i)
 {
@@ -316,6 +344,16 @@ static __always_inline int valid_cookie(const struct settings *cfg, __u8 *dns, v
 	return 0;
 }
 
+// pass lets a query through: to its reader when it can take it, else to the
+// kernel.
+static __always_inline int pass(struct xdp_md *ctx, int direct)
+{
+	return direct ? bpf_redirect_map(&xsks, ctx->rx_queue_index, XDP_PASS) : XDP_PASS;
+}
+
+// The longest frame a reader takes. Its buffers hold more, and no reply is longer.
+#define MAX_FRAME 1514
+
 SEC("xdp.frags")
 int dns_filter(struct xdp_md *ctx)
 {
@@ -362,6 +400,10 @@ int dns_filter(struct xdp_md *ctx)
 	int exempt = 0;
 	__u8 src[16] = {};
 	int srclen = 0;
+	struct addr_port dst = {};
+	__u64 frame = end - data;
+	int plain = cfg->bypass && !cfg->l3 && l3 == data + sizeof(struct ethhdr) && frame <= MAX_FRAME;
+	__u16 l3len;
 
 	if (proto == bpf_htons(ETH_P_IP)) {
 		struct iphdr *ip = l3;
@@ -382,6 +424,14 @@ int dns_filter(struct xdp_md *ctx)
 		__builtin_memcpy(k.addr, &net, 4);
 		__builtin_memcpy(src, &ip->saddr, 4);
 		srclen = 4;
+		dst.addr[10] = dst.addr[11] = 0xff;
+		__builtin_memcpy(dst.addr + 12, &ip->daddr, 4);
+		l3len = bpf_ntohs(ip->tot_len);
+		if (ihl != sizeof(*ip))
+			plain = 0;
+		l3len -= sizeof(*ip);
+		if (l3len > frame - sizeof(struct ethhdr) - sizeof(*ip))
+			plain = 0;
 		struct lpm4 lk = {.prefixlen = 32, .addr = ip->saddr};
 		exempt = bpf_map_lookup_elem(&exempt4, &lk) != 0;
 	} else if (proto == bpf_htons(ETH_P_IPV6)) {
@@ -405,6 +455,10 @@ int dns_filter(struct xdp_md *ctx)
 		__builtin_memcpy(k.addr, &hi, 8);
 		__builtin_memcpy(k.addr + 8, &lo, 8);
 		srclen = 16;
+		__builtin_memcpy(dst.addr, ip6->daddr.in6_u.u6_addr8, 16);
+		l3len = bpf_ntohs(ip6->payload_len);
+		if (l3len > frame - sizeof(struct ethhdr) - sizeof(*ip6))
+			plain = 0;
 		struct lpm6 lk = {.prefixlen = 128};
 		__builtin_memcpy(lk.addr, ip6->saddr.in6_u.u6_addr8, 16);
 		exempt = bpf_map_lookup_elem(&exempt6, &lk) != 0;
@@ -428,9 +482,15 @@ int dns_filter(struct xdp_md *ctx)
 		count(ST_DROP_INVALID);
 		return XDP_DROP;
 	}
+	if (plain && ulen <= l3len) {
+		dst.port = udp->dest;
+		plain = bpf_map_lookup_elem(&own, &dst) != 0;
+	} else {
+		plain = 0;
+	}
 	if (exempt) {
 		count(ST_EXEMPT);
-		return XDP_PASS;
+		return pass(ctx, plain);
 	}
 
 	__u64 now = bpf_ktime_get_ns();
@@ -454,7 +514,7 @@ int dns_filter(struct xdp_md *ctx)
 		__u64 t = now + cfg->period_ns;
 		bpf_map_update_elem(&tat, &k, &t, BPF_NOEXIST);
 		count(ok);
-		return XDP_PASS;
+		return pass(ctx, plain);
 	}
 	// GCRA without RRL's debt: a flooding network keeps its exact budget.
 #pragma unroll
@@ -467,11 +527,11 @@ int dns_filter(struct xdp_md *ctx)
 		}
 		if (__sync_val_compare_and_swap(tp, old, t + cfg->period_ns) == old) {
 			count(ok);
-			return XDP_PASS;
+			return pass(ctx, plain);
 		}
 	}
 	count(ok); // persistent contention: let userspace RRL decide
-	return XDP_PASS;
+	return pass(ctx, plain);
 }
 
 char LICENSE[] SEC("license") = "Dual MIT/GPL";

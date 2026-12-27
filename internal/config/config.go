@@ -166,9 +166,15 @@ type XDP struct {
 	// wanted total divided by Q. Uneven spread admits less than the total.
 	// 0: no cap.
 	UnverifiedPerCPU float64 `yaml:"unverified_queries_per_second_per_cpu"`
+	// Bypass answers the queries that pass without the kernel's network
+	// stack, over AF_XDP. The host's firewall and tcpdump do not see them.
+	Bypass bool `yaml:"bypass"`
 
 	ExemptPrefixes []netip.Prefix `yaml:"-"`
 }
+
+// maxBypassReply is an Ethernet MTU of 1500 without the IPv6 and UDP headers.
+const maxBypassReply = 1500 - 40 - 8
 
 // Lifecycle tunes process behaviour for orchestrators.
 type Lifecycle struct {
@@ -620,6 +626,11 @@ func (c *Config) validate() error {
 		if _, err := c.DNSPorts(); err != nil {
 			fail("xdp: %v", err)
 		}
+		if x.Bypass && c.DNS.MaxUDPSize > maxBypassReply {
+			fail("xdp.bypass: dns.max_udp_size must be at most %d, a reply has to fit one Ethernet frame", maxBypassReply)
+		}
+	} else if x.Bypass {
+		fail("xdp.bypass: needs xdp.interface")
 	}
 	if w := c.Lifecycle.WatchInterval.D(); w != 0 && w < 100*time.Millisecond {
 		fail("lifecycle.watch_interval: 0 (off) or >= 100ms")

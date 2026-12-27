@@ -42,6 +42,10 @@ xdp:
   # this times the receive queues that carry traffic: total / queues, if even.
   unverified_queries_per_second_per_cpu: 0
   exempt: []                # big resolver farms you know, monitoring
+  # Hand queries to gslbd around the kernel's network stack. About twice as many
+  # per second, but the host's firewall and tcpdump do not see them. Read
+  # docs/xdp.md, section 10, first.
+  bypass: false
 
 lifecycle:
   shutdown_delay: 0s        # Kubernetes: 5s, so endpoints drain before sockets close

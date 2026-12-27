@@ -50,11 +50,13 @@ type loaded struct {
 	Exempt4     *ebpf.Map     `ebpf:"exempt4"`
 	Exempt6     *ebpf.Map     `ebpf:"exempt6"`
 	Stats       *ebpf.Map     `ebpf:"stats"`
+	Own         *ebpf.Map     `ebpf:"own"`
+	Xsks        *ebpf.Map     `ebpf:"xsks"`
 }
 
 func (l *loaded) Close() error {
 	return errors.Join(l.DNSFilter.Close(), l.SettingsMap.Close(), l.Tat.Close(), l.UvTat.Close(),
-		l.Exempt4.Close(), l.Exempt6.Close(), l.Stats.Close())
+		l.Exempt4.Close(), l.Exempt6.Close(), l.Stats.Close(), l.Own.Close(), l.Xsks.Close())
 }
 
 // The structs that filter.c shares with this package, field by field.
@@ -75,7 +77,7 @@ type settings struct {
 	L3           uint8
 	Cookies      uint8
 	HasPrev      uint8
-	Pad8         uint8
+	Bypass       uint8
 	Ports        [4]uint16
 	Pad          uint16
 	_            [6]byte
@@ -85,6 +87,13 @@ type lpm4 struct {
 	_         structs.HostLayout
 	Prefixlen uint32
 	Addr      uint32
+}
+
+type addrPort struct {
+	_    structs.HostLayout
+	Addr [16]uint8
+	Port [2]uint8
+	Pad  uint16
 }
 
 type lpm6 struct {

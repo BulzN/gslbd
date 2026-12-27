@@ -182,11 +182,13 @@ func run() error {
 	reg.Register(dns.Collect)
 
 	if cfg.XDP.Interface != "" {
-		f, err := xdpfilter.Attach(xdpConfig(cfg, &d.secrets))
-		if err != nil {
+		var old *xdpfilter.Attachment
+		if in != nil {
+			old = in.xdp
+		}
+		if err := d.attachXDP(cfg, dns, old); err != nil {
 			return fmt.Errorf("xdp: %w", err)
 		}
-		d.xdp.Store(f)
 		defer func() {
 			if f := d.xdp.Load(); f != nil {
 				_ = f.Close()
@@ -197,9 +199,8 @@ func run() error {
 				f.Collect(add)
 			}
 		})
-		log.Info("xdp pre-filter attached", "interface", cfg.XDP.Interface, "mode", cfg.XDP.Mode,
-			"queries_per_second_per_network", cfg.XDP.QueriesPerSecond,
-			"unverified_queries_per_second_per_cpu", cfg.XDP.UnverifiedPerCPU, "fragment_aware", f.Frags())
+	} else if in != nil && in.xdp != nil {
+		_ = in.xdp.File.Close() // the filter goes with the old process
 	}
 	reg.Register(dns.QueryLog().Collect)
 
@@ -289,20 +290,26 @@ loop:
 			d.reload(*path, cfg)
 		case sigUpgrade:
 			log.Info("upgrade: starting the new binary with our sockets")
-			// An interface takes one XDP link: free it for the new process,
-			// and take it back if the upgrade fails.
-			if f := d.xdp.Swap(nil); f != nil {
-				_ = f.Close()
+			// The new process puts its program in the place of ours. A receive
+			// queue has one AF_XDP socket, so ours go first.
+			f := d.xdp.Load()
+			if f != nil && cfg.XDP.Bypass {
+				f.NoSockets()
+				dns.StopBypass()
 			}
-			if err := upgrade(dns, admLn, time.Minute); err != nil {
+			if err := upgrade(dns, admLn, f, time.Minute); err != nil {
 				log.Error("upgrade failed; still serving", "err", err)
-				if cfg.XDP.Interface != "" {
-					f, err := xdpfilter.Attach(xdpConfig(cfg, &d.secrets))
-					if err != nil {
-						log.Error("xdp: re-attach after the failed upgrade", "err", err)
-					} else {
-						d.xdp.Store(f)
+				if f != nil {
+					// The new process may have got as far as replacing the program.
+					a, err := f.Attachment()
+					if err == nil {
+						err = d.attachXDP(cfg, dns, a)
 					}
+					if err != nil {
+						d.xdp.Store(nil)
+						log.Error("xdp: re-attach after the failed upgrade", "err", err)
+					}
+					_ = f.Close()
 				}
 				continue
 			}
@@ -488,6 +495,9 @@ func (d *daemon) reload(path string, running *config.Config) {
 		return
 	}
 	d.reloads[0].Add(1)
+	if cfg.XDP.Bypass && !running.XDP.Bypass {
+		d.log.Warn("xdp.bypass turned on; restart to apply it")
+	}
 	if f := d.xdp.Load(); f != nil && cfg.XDP.Interface == running.XDP.Interface {
 		if err := f.Update(xdpConfig(cfg, &d.secrets)); err != nil {
 			d.log.Error("xdp: update", "err", err)

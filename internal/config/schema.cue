@@ -96,6 +96,7 @@ import (
 		table_size?:         int & >=1024 & <=16777216
 		exempt?: [...net.IPCIDR]
 		unverified_queries_per_second_per_cpu?: number & >=0
+		bypass?:                                bool
 	}
 	lifecycle?: {
 		shutdown_delay?: #Duration

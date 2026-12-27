@@ -44,6 +44,14 @@ func (g *readers) wakeAll() {
 
 func (g *readers) close() {}
 
+// StartBypass is Linux only.
+func (s *Server) StartBypass(int, int, func(queue, fd int) error) (zeroCopy bool, err error) {
+	return false, errors.ErrUnsupported
+}
+
+// StopBypass undoes StartBypass.
+func (s *Server) StopBypass() {}
+
 // serveUDP answers one datagram per syscall pair. Linux uses the batched
 // loop in udp_linux.go.
 func (s *Server) serveUDP(g *readers, i int, w *worker, _ bool) {

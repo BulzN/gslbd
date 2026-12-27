@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -98,6 +99,13 @@ func runLoad(addr string, workers int, stop <-chan struct{}) (ok, failed *atomic
 				default:
 				}
 				r, _, err := c.Exchange(q("app.gslb.test", dns.TypeA), addr)
+				if errors.Is(err, syscall.ECONNREFUSED) {
+					// Linux finds no socket for one in a million datagrams when others on
+					// the host connect sockets all the time, as this does: one that moves
+					// in the hash table takes the lookup along to another chain. Seen with
+					// a plain echo server too. If the server is gone, this fails again.
+					r, _, err = c.Exchange(q("app.gslb.test", dns.TypeA), addr)
+				}
 				if err == nil && (r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1) {
 					err = fmt.Errorf("bad answer: %v", r)
 				}

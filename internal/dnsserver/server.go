@@ -69,6 +69,7 @@ type Server struct {
 	perSource map[netip.Addr]int
 	bound     map[string]Sockets
 	readers   []*readers
+	rings     []func() uint64 // packets lost by each AF_XDP socket
 	closed    bool
 
 	reportLogged atomic.Int64 // health.Mono of the last error report logged
@@ -97,9 +98,10 @@ const (
 	dropSendBuffer         // the reply found the socket send buffer full
 	dropSendError          // the kernel refused the reply: no route, a firewall
 	dropSigning            // more new signatures asked for than this host can make
+	dropReceiveRing        // xdp.bypass: the reader was too slow. Counted by the kernel
 )
 
-var dropNames = [...]string{"malformed", "response", "tcp_capacity", "stale", "send_buffer", "send_error", "signing"}
+var dropNames = [...]string{"malformed", "response", "tcp_capacity", "stale", "send_buffer", "send_error", "signing", "receive_ring"}
 
 // RRL actions, for metrics.
 const (
@@ -292,6 +294,7 @@ func (s *Server) Close() {
 	s.bound = nil
 	groups := s.readers
 	s.readers = nil
+	s.rings = nil
 	for _, g := range groups {
 		g.wakeAll()
 	}
@@ -486,6 +489,9 @@ func (s *Server) Collect(add func(telemetry.Metric)) {
 		for i := range reports {
 			reports[i] += st.reports[i].Load()
 		}
+	}
+	for _, lost := range s.rings {
+		dropped[dropReceiveRing] += lost()
 	}
 	s.mu.Unlock()
 

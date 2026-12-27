@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/BulzN/gslbd/internal/dnsserver"
+	"github.com/BulzN/gslbd/internal/xdpfilter"
 )
 
 // Zero-loss upgrade (SIGUSR2), the model pingora and gdnsd's replace use:
@@ -27,6 +28,12 @@ type handover struct {
 	Admin int               `json:"admin"`
 	Ready int               `json:"ready"`
 	DNS   map[string]sockFD `json:"dns"`
+	XDP   *xdpFD            `json:"xdp,omitempty"`
+}
+
+type xdpFD struct {
+	FD   int    `json:"fd"`
+	Mode string `json:"mode"`
 }
 
 type sockFD struct {
@@ -38,6 +45,7 @@ type sockFD struct {
 type inheritance struct {
 	admin net.Listener
 	dns   map[string]dnsserver.Sockets
+	xdp   *xdpfilter.Attachment
 	ready *os.File
 }
 
@@ -80,6 +88,9 @@ func inherit() (*inheritance, error) {
 		socks.TCP = l.(*net.TCPListener) //nolint:forcetypeassert // a TCP socket was passed
 		in.dns[addr] = socks
 	}
+	if h.XDP != nil {
+		in.xdp = &xdpfilter.Attachment{File: os.NewFile(uintptr(h.XDP.FD), "xdp"), Mode: h.XDP.Mode} //nolint:gosec // fd numbers are small
+	}
 	return in, nil
 }
 
@@ -100,7 +111,7 @@ func (in *inheritance) signalReady() {
 
 // upgrade starts the binary on disk with this process's sockets and waits
 // until it reports ready. On error the caller keeps serving.
-func upgrade(dns *dnsserver.Server, admin net.Listener, timeout time.Duration) error {
+func upgrade(dns *dnsserver.Server, admin net.Listener, xdp *xdpfilter.Filter, timeout time.Duration) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -137,6 +148,13 @@ func upgrade(dns *dnsserver.Server, admin net.Listener, timeout time.Duration) e
 		}
 		fds.TCP = add(f)
 		h.DNS[addr] = fds
+	}
+	if xdp != nil {
+		a, err := xdp.Attachment()
+		if err != nil {
+			return err
+		}
+		h.XDP = &xdpFD{FD: add(a.File), Mode: a.Mode}
 	}
 	r, w, err := os.Pipe()
 	if err != nil {
