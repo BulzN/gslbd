@@ -60,11 +60,11 @@ The L3 mode is chosen from the type of the device, so no setting is needed for a
 | Kernel | 5.12 or later | Compare-and-swap on a map value. |
 | Kernel, multi-buffer | 5.18 or later, and a driver that supports it | The `xdp.frags` flag, needed for jumbo frames. |
 | NIC settings, native mode | The driver decides. `ena` needs an MTU of 3498 or less and at most half of its queues in use. | Section 3.2. |
-| Compiler, only to regenerate the object | clang 14 or later, option `-mcpu=v3` | Without it the build fails or the verifier refuses the program. |
+| Compiler, only at build time | clang 14 or later, option `-mcpu=v3`. `make bpf` and the image build bring their own | Without the option the verifier refuses the program. |
 | Capabilities | CAP_BPF, CAP_NET_ADMIN, CAP_PERFMON | Load and attach. |
 | Placement | A node, not a restricted pod | The Pod Security restricted profile forbids these capabilities. |
 
-The compiled objects are committed, so building `gslbd` needs no compiler. Run `make generate` after editing `internal/xdpfilter/bpf/filter.c`.
+The compiled objects are not committed. `make bpf` builds them from `internal/xdpfilter/bpf/filter.c` in a container, and so does the image build. A `gslbd` built without them runs, but refuses a configuration with `xdp` in it. `TestLayout` compares the structures on both sides.
 
 ### 3.1 Drivers without multi-buffer support
 
