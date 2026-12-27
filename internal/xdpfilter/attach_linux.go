@@ -77,6 +77,6 @@ func Attach(c Config) (*Filter, error) {
 const refusedHint = "the driver refused it and the reason is in the kernel log (dmesg); usual causes: the MTU is too large for XDP (ip link set mtu), or too many queues are in use (ethtool -L); mode: generic works without either change, at a higher cost per packet"
 
 func (f *Filter) attach(ifindex int, flags link.XDPAttachFlags) (err error) {
-	f.link, err = link.AttachXDP(link.XDPOptions{Program: f.objs.DnsFilter, Interface: ifindex, Flags: flags})
+	f.link, err = link.AttachXDP(link.XDPOptions{Program: f.objs.DNSFilter, Interface: ifindex, Flags: flags})
 	return err
 }

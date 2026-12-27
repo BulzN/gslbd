@@ -33,6 +33,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 arch=$(ssh "$host" uname -m)
 case $arch in x86_64) goarch=amd64 ;; aarch64) goarch=arm64 ;; *) echo "unsupported $arch"; exit 1 ;; esac
+make -s bpf # the filter itself
 CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -trimpath -o "$tmp/gslbd" ./cmd/gslbd
 CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go test -c -o "$tmp/xdpfilter.test" ./internal/xdpfilter
 sender=${XDP_SENDER:-}
