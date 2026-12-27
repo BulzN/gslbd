@@ -181,7 +181,7 @@ func TestOverrideForm(t *testing.T) {
 	// Someone sets the weight to 70 while a page that showed drain/100 is
 	// open. Changing the weight from that page is refused and says what it
 	// is now; changing only the state applies and keeps the 70.
-	if err := pins.Update(a, func(o state.Override) state.Override { o.Weight = 70; return o }); err != nil {
+	if err := pins.Update(a, func(o state.Override) (state.Override, bool) { o.Weight = 70; return o, true }); err != nil {
 		t.Fatal(err)
 	}
 	rec = ok(form("drain", "50", "drain", "100"))

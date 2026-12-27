@@ -141,6 +141,24 @@ func Handler(o Options) http.Handler {
 	mux.HandleFunc("GET /api/v1/pins", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, o.Pins.List())
 	})
+	// The same for a peer (health.share_overrides), with the time of each, and
+	// a proof that whoever answers holds the admin token.
+	mux.HandleFunc("GET /api/v1/shared", func(w http.ResponseWriter, r *http.Request) {
+		m, on := o.Pins.Shared()
+		nonce := r.URL.Query().Get("nonce")
+		if !on || len(o.Token) < MinSharedToken || len(nonce) < 16 || len(nonce) > 64 {
+			http.NotFound(w, r)
+			return
+		}
+		body, err := json.Marshal(m)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(ProofHeader, Proof(o.Token, nonce, body))
+		_, _ = w.Write(body)
+	})
 	mux.HandleFunc("PUT /api/v1/pins/{addr}", func(w http.ResponseWriter, r *http.Request) {
 		if !o.writable(w, r) {
 			return
@@ -256,7 +274,13 @@ func Handler(o Options) http.Handler {
 		}
 		_, _ = io.WriteString(w, "ready\n")
 	})
-	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Vary", "Accept")
+		if strings.Contains(r.Header.Get("Accept"), "application/openmetrics-text") {
+			w.Header().Set("Content-Type", telemetry.OpenMetricsType)
+			telemetry.WriteOpenMetrics(w, reg.Gather())
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		telemetry.WritePrometheus(w, reg.Gather())
 	})
@@ -352,11 +376,11 @@ type change struct {
 // steered traffic by hand. conflict: a field to change no longer holds the
 // value in was, and nothing was written.
 func (o *Options) apply(a netip.Addr, c change, remote, who string) (before, after state.Override, conflict bool, err error) {
-	err = o.Pins.Update(a, func(v state.Override) state.Override {
+	err = o.Pins.Update(a, func(v state.Override) (state.Override, bool) {
 		before, after = v, v
 		if c.was != nil && (c.state != nil && v.State != c.was.State || c.weight != nil && v.Weight != c.was.Weight) {
 			conflict = true
-			return v
+			return v, false
 		}
 		if c.state != nil {
 			after.State = *c.state
@@ -364,17 +388,12 @@ func (o *Options) apply(a netip.Addr, c change, remote, who string) (before, aft
 		if c.weight != nil {
 			after.Weight = *c.weight
 		}
-		return after
+		return after, true
 	})
 	if err == nil && !conflict && after != before {
-		o.Log.Info("override set", "who", who, "addr", a, "from", overrideText(before), "to", overrideText(after), "remote", remote)
+		o.Log.Info("override set", "who", who, "addr", a, "from", before.String(), "to", after.String(), "remote", remote)
 	}
 	return before, after, conflict, err
-}
-
-// overrideText is an override as "drain/50%": state, then weight.
-func overrideText(o state.Override) string {
-	return o.State.String() + "/" + strconv.FormatUint(uint64(o.Weight), 10) + "%"
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

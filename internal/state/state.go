@@ -36,13 +36,15 @@ type Snapshot struct {
 	Domains    []*Domain // sorted by name, for the API
 	Regions    []string  // region id -> name; id 0 is "no region"
 
-	zones   map[string]*Zone    // key: lower-case wire-format name
-	domains map[string]*Domain  // key: lower-case wire-format name
-	ents    map[string]bool     // empty non-terminals: names with only descendants
-	listed  map[netip.Addr]bool // every backend address
-	topo    []topoLevel         // longest prefix first
-	geo     *geoip.Table        // clients no topology prefix matches; nil: none
-	order   [][]uint16          // region id -> itself, then its fallbacks
+	zones   map[string]*Zone      // key: lower-case wire-format name
+	domains map[string]*Domain    // key: lower-case wire-format name
+	records map[string][]*Records // key: lower-case wire-format name
+	others  map[string]bool       // names that exist without being a domain: owners of records, and empty non-terminals
+	agents  map[string]bool       // agent domains of RFC 9567 in zones served here
+	listed  map[netip.Addr]bool   // every backend address
+	topo    []topoLevel           // longest prefix first
+	geo     *geoip.Table          // clients no topology prefix matches; nil: none
+	order   [][]uint16            // region id -> itself, then its fallbacks
 }
 
 // topoLevel holds the topology prefixes of one length and family. Longest
@@ -61,6 +63,8 @@ type Zone struct {
 	SOA    []byte   // SOA RDATA in wire format
 	Serial uint32   // SOA SERIAL, copied into ZONEVERSION (RFC 9660)
 	NS     [][]byte // NS RDATA (target names) in wire format
+
+	ErrorReports []byte // agent domain in wire format (RFC 9567); nil: none
 
 	Sec *dnssec.Zone // nil: unsigned
 }
@@ -205,8 +209,8 @@ func (s *Snapshot) Zone(name []byte, labels []uint8) (*Zone, int) {
 // Domain returns the domain registered at the lower-case wire-format name.
 func (s *Snapshot) Domain(name []byte) *Domain { return s.domains[string(name)] }
 
-// IsENT reports whether name is an empty non-terminal.
-func (s *Snapshot) IsENT(name []byte) bool { return s.ents[string(name)] }
+// Exists reports whether name exists without being a domain.
+func (s *Snapshot) Exists(name []byte) bool { return s.others[string(name)] }
 
 // RegionOrder returns the regions to try for a client address, nearest
 // first, or nil when the address is in no region. The slice is shared.
@@ -239,6 +243,7 @@ func (s *Snapshot) regionOf(a netip.Addr) uint16 {
 type Client struct {
 	Addr    netip.Addr // EDNS Client Subnet address, else the resolver
 	Regions []uint16   // see Snapshot.RegionOrder; nil if unknown
+	Again   bool       // the same query as before: do not count its answer twice
 }
 
 // Select appends to dst the addresses to answer for the address family and
@@ -266,7 +271,7 @@ func (d *Domain) Select(dst []netip.Addr, v6 bool, c Client) []netip.Addr {
 	if v6 {
 		bs = d.V6
 	}
-	sel := selector{affinity: d.Affinity, warmup: d.Warmup, rampup: d.Rampup}
+	sel := selector{affinity: d.Affinity, again: c.Again, warmup: d.Warmup, rampup: d.Rampup}
 	if d.Affinity {
 		sel.key = addrHash(c.Addr)
 	}
@@ -310,6 +315,7 @@ type selector struct {
 	share    float64 // minimum share of a group's weight that must be up
 	region   uint16  // only this region; 0: any
 	affinity bool
+	again    bool    // do not count this answer
 	key      uint64  // client network hash, with affinity
 	warmup   float64 // probability of answering from the next priority
 	rampup   int64   // slow-start duration, ns
@@ -637,7 +643,7 @@ func (s *selector) pickRank(tier []Backend, k int, dst []netip.Addr, rp *ramp) [
 	for i := range n {
 		dst = append(dst, top[i].b.Addr)
 	}
-	if n > 0 && top[0].b.picks != nil && rand.Uint32()%answerSample == 0 {
+	if n > 0 && top[0].b.picks != nil && !s.again && rand.Uint32()%answerSample == 0 {
 		top[0].b.picks.Add(1)
 	}
 	return dst
@@ -762,7 +768,9 @@ func BuildPinned(cfg *config.Config, statuses map[health.Target]*health.Status, 
 		Regions:    []string{""},
 		zones:      map[string]*Zone{},
 		domains:    map[string]*Domain{},
-		ents:       map[string]bool{},
+		records:    map[string][]*Records{},
+		others:     map[string]bool{},
+		agents:     map[string]bool{},
 		listed:     map[netip.Addr]bool{},
 	}
 
@@ -814,20 +822,28 @@ func BuildPinned(cfg *config.Config, statuses map[health.Target]*health.Status, 
 		s.Domains = append(s.Domains, d)
 	}
 
-	// Every proper ancestor of a domain, down to its zone apex, exists in the
+	s.addRecords(cfg)
+
+	// Every proper ancestor of a name, down to its zone apex, exists in the
 	// DNS tree. Without this, a query for such a name would get NXDOMAIN and
-	// a resolver honouring RFC 8020 would stop resolving the domain below it.
+	// a resolver honouring RFC 8020 would stop resolving the names below it.
+	exists := func(name string) {
+		for zone := cfg.ZoneOf(name); name != zone && name != ""; _, name, _ = strings.Cut(name, ".") {
+			if key := string(WireName(name)); s.domains[key] == nil {
+				s.others[key] = true
+			}
+		}
+	}
 	for _, d := range s.Domains {
-		zone := cfg.ZoneOf(d.Name)
-		for name := d.Name; name != zone; {
-			_, parent, _ := strings.Cut(name, ".")
-			if parent == zone || parent == "" {
-				break
-			}
-			if key := string(WireName(parent)); s.domains[key] == nil {
-				s.ents[key] = true
-			}
-			name = parent
+		exists(d.Name)
+	}
+	for i := range cfg.Records {
+		exists(cfg.Records[i].Name)
+	}
+	for _, zc := range cfg.Zones {
+		if a := zc.ErrorReports; a != "" && cfg.ZoneOf(a) != "" {
+			exists(a)
+			s.agents[string(WireName(a))] = true
 		}
 	}
 
@@ -874,11 +890,16 @@ func (s *Snapshot) signZones(cfg *config.Config, now time.Time) error {
 			if len(d.V6) > 0 {
 				types = append(types, 28) // AAAA
 			}
-			names = append(names, dnssec.Name{Wire: WireName(d.Name), Types: types})
+			names = append(names, dnssec.Name{Wire: WireName(d.Name), Types: types, Sets: len(d.V4) + len(d.V6)})
 		}
-		for ent := range s.ents {
-			if n := nameOf([]byte(ent)); cfg.ZoneOf(n) == zc.Name {
-				names = append(names, dnssec.Name{Wire: []byte(ent)})
+		for other := range s.others {
+			if n := nameOf([]byte(other)); cfg.ZoneOf(n) == zc.Name {
+				names = append(names, dnssec.Name{Wire: []byte(other)})
+			}
+		}
+		for i := range cfg.Records {
+			if r := &cfg.Records[i]; cfg.ZoneOf(r.Name) == zc.Name {
+				names = append(names, dnssec.Name{Wire: WireName(r.Name), Types: []uint16{r.Code}})
 			}
 		}
 		d := zc.DNSSEC
@@ -1065,6 +1086,9 @@ func buildZone(zc config.Zone) *Zone {
 		soa = binary.BigEndian.AppendUint32(soa, v)
 	}
 	z := &Zone{Name: zc.Name, TTL: zc.TTL, NegTTL: min(zc.TTL, zc.Minimum), SOA: soa, Serial: zc.Serial}
+	if zc.ErrorReports != "" {
+		z.ErrorReports = WireName(zc.ErrorReports)
+	}
 	for _, ns := range zc.NS {
 		z.NS = append(z.NS, WireName(ns))
 	}

@@ -138,7 +138,7 @@ func TestReportIsALease(t *testing.T) {
 			}
 		}
 		mustReport(t, pins, netip.MustParseAddr("::ffff:192.0.2.1"), 0, 10*time.Second) // the same address
-		if err := pins.Update(a, func(o Override) Override { o.Weight = 50; return o }); err != nil {
+		if err := pins.Update(a, func(o Override) (Override, bool) { o.Weight = 50; return o, true }); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(9 * time.Second)
@@ -195,7 +195,7 @@ func TestReportBesideOverride(t *testing.T) {
 		}
 	})
 	for range 50 {
-		if err := pins.Update(a, func(o Override) Override { o.Weight++; return o }); err != nil {
+		if err := pins.Update(a, func(o Override) (Override, bool) { o.Weight++; return o, true }); err != nil {
 			t.Fatal(err)
 		}
 	}

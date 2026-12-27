@@ -261,6 +261,14 @@ func TestAnswerCounter(t *testing.T) {
 	within(t, "sampled share of weight 3 of 4", int(bs[1].picks.Load()), sampled, 0.75)
 
 	plain := weighted(1, 3) // no counter
+	for i := range 10000 { // a query that was put off and comes again
+		c := cs[i%len(cs)]
+		c.Again = true
+		d.Select(buf[:0], false, c)
+	}
+	if n := int(bs[0].picks.Load() + bs[1].picks.Load()); n != sampled {
+		t.Fatalf("queries that came again were counted, %d and not %d", n, sampled)
+	}
 	if (&Domain{MaxAnswers: 1, V4: plain}).Select(buf[:0], false, cs[0]); plain[0].Answers()+plain[1].Answers() != 0 {
 		t.Error("counted without affinity")
 	}

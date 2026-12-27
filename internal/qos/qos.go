@@ -85,6 +85,15 @@ func (g Gilbert) ToRise(rise int) float64 {
 	return hit(g.B, g.A, rise)
 }
 
+// LostToRise is how many of the ToRise probes fail. Each run of failures has
+// 1/B probes, of which the first run's first is the one that already failed,
+// and after each run the next rise probes all succeed with probability
+// (1-A)^(rise-1), or a new run starts.
+func (g Gilbert) LostToRise(rise int) float64 {
+	q := math.Pow(1-g.A, float64(rise-1))
+	return (1-g.B)/g.B + (1-q)/q/g.B
+}
+
 // hit is the expected number of steps of a two state chain until n visits to
 // one state in a row, starting from the other. enter is the probability of
 // entering the counted state and leave of leaving it.

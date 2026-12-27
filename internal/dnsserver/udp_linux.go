@@ -4,7 +4,6 @@ package dnsserver
 
 import (
 	"errors"
-	"net"
 	"net/netip"
 	"runtime"
 	"time"
@@ -43,6 +42,8 @@ type batch struct {
 	outIov [udpBatch]unix.Iovec
 	outCtl [udpBatch][ctlWords]uint64
 	resps  [udpBatch][respCap]byte
+
+	replies int // how many of out are to be sent
 }
 
 func newBatch() *batch {
@@ -62,35 +63,23 @@ func newBatch() *batch {
 // enablePktinfo asks the kernel to report each datagram's destination
 // address, so replies on a wildcard socket can leave from it. A dual-stack
 // socket reports IPv4 traffic as IPV6_PKTINFO with a v4-mapped address.
-func enablePktinfo(c *net.UDPConn) error {
-	rc, err := c.SyscallConn()
-	if err != nil {
-		return err
+func (u *UDPSocket) enablePktinfo() error {
+	if unix.SetsockoptInt(u.fd, unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1) == nil {
+		return nil
 	}
-	var serr error
-	if err := rc.Control(func(fd uintptr) {
-		if serr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1); serr != nil {
-			serr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_PKTINFO, 1) // IPv4-only socket
-		}
-	}); err != nil {
-		return err
-	}
-	return serr
+	return unix.SetsockoptInt(u.fd, unix.IPPROTO_IP, unix.IP_PKTINFO, 1) // IPv4-only socket
 }
 
-// serveUDP drains c with recvmmsg and answers with sendmmsg. Both run in
-// non-blocking mode on the runtime netpoller: when the socket is empty the
-// goroutine parks instead of holding an OS thread. With pktinfo, each reply
-// carries the destination address of its query as its source.
-func (s *Server) serveUDP(c *net.UDPConn, w *worker, pktinfo bool) {
-	stamps := enableTimestamps(c)
-	control := pktinfo || stamps
+// serveUDP is reader i of g. It receives with recvmmsg and answers with
+// sendmmsg, both non-blocking. With pktinfo, each reply carries the
+// destination address of its query as its source.
+func (s *Server) serveUDP(g *readers, i int, w *worker, pktinfo bool) {
 	defer s.udpWG.Done()
-	rc, err := c.SyscallConn()
-	if err != nil {
-		s.log.Error("udp: no raw conn", "err", err)
-		return
-	}
+	r := g.all[i]
+	r.pin()
+	r.helped = &w.st.helped
+	stamps := unix.SetsockoptInt(r.fd, unix.SOL_SOCKET, unix.SO_TIMESTAMPNS, 1) == nil // the receive time of each datagram
+	control := pktinfo || stamps
 	b := newBatch()
 	defer runtime.KeepAlive(b)
 	for !s.closing.Load() {
@@ -101,84 +90,114 @@ func (s *Server) serveUDP(c *net.UDPConn, w *worker, pktinfo bool) {
 				b.in[i].hdr.SetControllen(ctlWords * 8)
 			}
 		}
-		var n int
-		var serr error
-		if err := rc.Read(func(fd uintptr) bool {
-			n, serr = mmsg(unix.SYS_RECVMMSG, fd, b.in[:])
-			return !errors.Is(serr, unix.EAGAIN)
-		}); err != nil {
-			return // read deadline set by Close, or closed
+		if n := g.next(i, b.in[:]); n > 0 {
+			w.answerBatch(b, n, stamps, pktinfo, &g.waiting)
+			w.st.send(g, i, b.out[:b.replies])
 		}
-		if serr != nil {
-			continue
+		// One signature, then back to the socket, see waiting.
+		if n := g.takeWaiting(i, b); n > 0 {
+			w.answerBatch(b, n, stamps, pktinfo, nil)
+			w.st.send(g, i, b.out[:b.replies])
 		}
+	}
+	for g.waiting.take(b) > 0 { // these are not in the socket any more
+		w.answerBatch(b, 1, stamps, pktinfo, nil)
+		w.st.send(g, i, b.out[:b.replies])
+	}
+}
 
-		var now int64
-		if stamps {
-			now = time.Now().UnixNano() // one clock read per batch; SO_TIMESTAMPNS is CLOCK_REALTIME too
+// answerBatch answers the first n queries of b and leaves b.replies replies in
+// b.out. A query whose answer needs a new signature goes to later, if that is
+// not nil.
+func (w *worker) answerBatch(b *batch, n int, stamps, pktinfo bool, later *waiting) {
+	var now int64
+	if stamps {
+		now = time.Now().UnixNano() // one clock read per batch; SO_TIMESTAMPNS is CLOCK_REALTIME too
+	}
+	m := 0
+	for i := range n {
+		var ctl int
+		var rx int64
+		if stamps || pktinfo {
+			ctl, rx = parseControl(&b.inCtl[i], int(b.in[i].hdr.Controllen), &b.outCtl[m])
 		}
-		m := 0
-		for i := range n {
-			var ctl int
-			var rx int64
-			if control {
-				ctl, rx = parseControl(&b.inCtl[i], int(b.in[i].hdr.Controllen), &b.outCtl[m])
-			}
-			if rx > 0 {
-				// Queue delay: time spent in the kernel's socket buffer,
-				// the leading indicator of overload.
-				age := time.Duration(max(now-rx, 0))
+		if rx > 0 {
+			// Queue delay: time spent in the kernel's socket buffer,
+			// the leading indicator of overload.
+			age := time.Duration(max(now-rx, 0))
+			if later != nil { // else it was counted when it arrived
 				w.qdelay.Record(age)
-				if s.opts.ShedAfter > 0 && age > s.opts.ShedAfter {
-					w.st.dropped[dropStale].Add(1)
-					continue
-				}
 			}
-			req := b.reqs[i][:b.in[i].len]
-			w.port = sockaddrPort(&b.names[i])
-			resp := w.handleInto(b.resps[m][:0], req, sockaddrAddr(&b.names[i]), false)
-			if resp == nil {
+			if w.srv.opts.ShedAfter > 0 && age > w.srv.opts.ShedAfter {
+				w.st.dropped[dropStale].Add(1)
 				continue
 			}
-			out := &b.out[m].hdr
-			out.Name = b.in[i].hdr.Name
-			out.Namelen = b.in[i].hdr.Namelen
-			b.outIov[m].Base = &b.resps[m][0]
-			b.outIov[m].SetLen(len(resp))
-			out.Control = nil
-			out.SetControllen(0)
-			if pktinfo && ctl > 0 {
-				out.Control = (*byte)(unsafe.Pointer(&b.outCtl[m]))
-				out.SetControllen(ctl)
-			}
-			m++
 		}
+		req := b.reqs[i][:b.in[i].len]
+		w.port = sockaddrPort(&b.names[i])
+		if w.port == 0 { // nothing can be sent there
+			w.st.dropped[dropMalformed].Add(1)
+			continue
+		}
+		w.canWait, w.unsignedYet, w.again = later != nil, false, later == nil
+		resp := w.handleInto(b.resps[m][:0], req, sockaddrAddr(&b.names[i]), false)
+		if w.unsignedYet && !later.put(b, i) {
+			w.st.dropped[dropSigning].Add(1)
+		}
+		if resp == nil {
+			continue
+		}
+		out := &b.out[m].hdr
+		out.Name = b.in[i].hdr.Name
+		out.Namelen = b.in[i].hdr.Namelen
+		b.outIov[m].Base = &resp[0] // in b.resps[m], unless a response outgrew it
+		b.outIov[m].SetLen(len(resp))
+		out.Control = nil
+		out.SetControllen(0)
+		if pktinfo && ctl > 0 {
+			out.Control = (*byte)(unsafe.Pointer(&b.outCtl[m]))
+			out.SetControllen(ctl)
+		}
+		m++
+	}
+	w.flushLog()
+	b.replies = m
+}
 
-		w.flushLog()
-		for sent := 0; sent < m; {
-			var k int
-			// Never wait for send buffer space. Replies the kernel cannot
-			// transmit yet (e.g. queued behind neighbour resolution: an
-			// attacker forging sources inside an on-link prefix fills the
-			// ARP/ND cache, RFC 6583) hold the buffer for seconds; waiting
-			// would stop this goroutine from receiving, and every query,
-			// legitimate or not, would then overflow the receive buffer.
-			// A reply the network cannot carry now is dropped and counted.
-			if err := rc.Write(func(fd uintptr) bool {
-				k, serr = mmsg(unix.SYS_SENDMMSG, fd, b.out[sent:m])
-				return true
-			}); err != nil {
-				return // closed
-			}
-			if errors.Is(serr, unix.EAGAIN) {
-				w.st.dropped[dropSendBuffer].Add(uint64(m - sent)) //nolint:gosec // m > sent
-				break
-			}
-			if serr != nil || k <= 0 {
-				break // e.g. EPERM from a firewall: drop the rest, as sendto would
-			}
-			sent += k
+// send sends every reply of reader i that it can, and counts the others.
+func (st *shard) send(g *readers, i int, out []mmsghdr) {
+	r := g.all[i]
+	fd, second := r.fd, false
+	for len(out) > 0 {
+		// Never wait for send buffer space. Replies the kernel cannot
+		// transmit yet (e.g. queued behind neighbour resolution: an
+		// attacker forging sources inside an on-link prefix fills the
+		// ARP/ND cache, RFC 6583) hold the buffer for seconds; waiting
+		// would stop this goroutine from receiving, and every query,
+		// legitimate or not, would then overflow the receive buffer.
+		// A reply the network cannot carry now is dropped and counted.
+		k, err := mmsg(unix.SYS_SENDMMSG, fd, out)
+		if errors.Is(err, unix.EAGAIN) && !second && len(g.all) > 1 {
+			// All that a CPU receives goes through one socket, so the replies
+			// that wait fill its buffer while others are empty. Any socket of
+			// the group has the right source address. Take a different one
+			// each time, so that they fill evenly.
+			r.spare = (r.spare + 1) % (len(g.all) - 1)
+			fd, second = g.all[(i+1+r.spare)%len(g.all)].fd, true
+			continue
 		}
+		if errors.Is(err, unix.EAGAIN) {
+			st.dropped[dropSendBuffer].Add(uint64(len(out)))
+			return
+		}
+		if err != nil || k <= 0 {
+			// The kernel stops at a reply it cannot send (no route, or a
+			// firewall says no) and reports that when it is the first one.
+			// The replies after it go to other clients.
+			st.dropped[dropSendError].Add(1)
+			k = 1
+		}
+		out = out[k:]
 	}
 }
 
@@ -227,21 +246,13 @@ func parseControl(inWords *[ctlWords]uint64, inLen int, outWords *[ctlWords]uint
 	return ctl, rx
 }
 
-// enableTimestamps asks the kernel for each datagram's receive time.
-func enableTimestamps(c *net.UDPConn) bool {
-	rc, err := c.SyscallConn()
-	if err != nil {
-		return false
-	}
-	var serr error
-	if rc.Control(func(fd uintptr) { serr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_TIMESTAMPNS, 1) }) != nil {
-		return false
-	}
-	return serr == nil
-}
-
-func mmsg(trap uintptr, fd uintptr, msgs []mmsghdr) (int, error) {
-	n, _, errno := unix.Syscall6(trap, fd, uintptr(unsafe.Pointer(&msgs[0])), uintptr(len(msgs)), unix.MSG_DONTWAIT, 0, 0)
+// mmsg is one non-blocking recvmmsg or sendmmsg. It is a raw system call: a
+// batch keeps the kernel busy for 20 to 100 us, the Go runtime takes that for
+// a blocked thread, and its monitor would wake every 20 us to give the
+// processor to another one. The socket outlives the call, because Close waits
+// for the readers before it closes any.
+func mmsg(trap uintptr, fd int, msgs []mmsghdr) (int, error) {
+	n, _, errno := unix.RawSyscall6(trap, uintptr(fd), uintptr(unsafe.Pointer(&msgs[0])), uintptr(len(msgs)), unix.MSG_DONTWAIT, 0, 0)
 	if errno != 0 {
 		return 0, errno
 	}

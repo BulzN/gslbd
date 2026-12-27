@@ -2,6 +2,7 @@ package dnsserver
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"time"
 
@@ -26,13 +27,14 @@ const (
 	headerLen      = 12
 	minUDP         = 512
 	maxQuery       = 4096 // larger queries are not legitimate for this server
-	respCap        = 4096 // worst-case response is ~1.3 KiB (16 AAAA + SOA + OPT)
+	respCap        = 4096 // 16 AAAA + SOA + OPT is ~1.3 KiB, records are at most 2 KiB; a longer response allocates
 	optLen         = 11   // OPT RR without options
 	optNSID        = 3    // RFC 5001
 	optECS         = 8    // EDNS Client Subnet (RFC 7871)
 	optCookie      = 10   // DNS Cookies (RFC 7873)
 	optKeepalive   = 11   // edns-tcp-keepalive (RFC 7828)
 	optEDE         = 15   // Extended DNS Errors (RFC 8914)
+	optReport      = 18   // Report-Channel, the agent domain (RFC 9567)
 	optZoneVersion = 19   // ZONEVERSION, RFC 9660. The query payload must be empty.
 
 	typeNXNAME = 128 // RFC 9824 meta-type, never a valid query
@@ -48,6 +50,7 @@ const (
 	typeA       = 1
 	typeNS      = 2
 	typeSOA     = 6
+	typeTXT     = 16
 	typeAAAA    = 28
 	typeOPT     = 41
 	typeRRSIG   = 46
@@ -112,12 +115,17 @@ type worker struct {
 	ns    uint16
 	addrs [config.MaxAnswersLimit]netip.Addr
 
-	ede      int    // Extended DNS Error for this response; -1: none
-	edeText  string // optional EXTRA-TEXT
-	apexOff  int    // offset of the zone apex in the query name; -1: no zone
-	zv       bool   // include ZONEVERSION (authoritative and the query asked)
-	zvLab    byte   // labels in the zone name, root label not counted
-	zvSerial uint32
+	ede         int    // Extended DNS Error for this response; -1: none
+	edeText     string // optional EXTRA-TEXT
+	apexOff     int    // offset of the zone apex in the query name; -1: no zone
+	zv          bool   // include ZONEVERSION (authoritative and the query asked)
+	zvLab       byte   // labels in the zone name, root label not counted
+	zvSerial    uint32
+	report      []byte // agent domain for the Report-Channel option; nil: none
+	canWait     bool   // set by the caller: put the query off if its answer needs a new signature
+	unsignedYet bool   // that is what happened, so there is no response
+	again       bool   // set by the caller: this query was put off before
+	prove       bool   // the client has to prove its address: truncate, it comes back over TCP
 
 	slips  int                  // RRL: limited responses since the last slip
 	mono   int64                // monotonic clock, read once per batch
@@ -195,7 +203,7 @@ func (w *worker) handleInto(dst, req []byte, src netip.Addr, tcp bool) []byte {
 	}
 	q := &w.q
 	w.ede, w.edeText, w.apexOff = -1, "", -1
-	w.zv = false
+	w.zv, w.report, w.prove = false, nil, false
 	rcode := q.parse(req)
 	if q.cookieLen == clientCookieLen+serverCookieLen {
 		q.cookieOK, q.cookieRenew = validCookieAny(&w.srv.opts.CookieSecret, &w.srv.opts.PrevCookieSecret, w.srv.opts.HasPrevCookie, q.cookie[:clientCookieLen], q.cookie[clientCookieLen:q.cookieLen], w.src.Unmap(), uint32(time.Now().Unix())) //nolint:gosec // RFC 1982 serial
@@ -273,7 +281,7 @@ func (w *worker) answer(req []byte, q *query, src netip.Addr, tcp bool) []byte {
 	// Outside our zones an authoritative-only server refuses. Zone transfers
 	// are not implemented; an empty answer could be taken for an empty zone.
 	if zone != nil {
-		w.apexOff = apexOff
+		w.apexOff, w.report = apexOff, zone.ErrorReports
 		if q.zonever {
 			w.zv, w.zvLab, w.zvSerial = true, zoneLabels(q, apexOff), zone.Serial
 		}
@@ -297,15 +305,20 @@ func (w *worker) answer(req []byte, q *query, src netip.Addr, tcp bool) []byte {
 	}
 	do := q.do && sec != nil
 	apexPtr := uint16(0xC000 | (headerLen + apexOff))
+	addresses := dom != nil && (q.qtype == typeA || q.qtype == typeAAAA || q.qtype == typeANY)
+	var set *state.Records
+	if !addresses {
+		set = snap.Records(name, q.qtype)
+	}
 	switch {
-	case dom != nil && (q.qtype == typeA || q.qtype == typeAAAA || q.qtype == typeANY):
+	case addresses:
 		// ANY gets the address records only, a subset permitted by RFC 8482.
 		v6 := q.qtype == typeAAAA || q.qtype == typeANY && len(dom.V4) == 0
 		if (!v6 && len(dom.V4) == 0) || (v6 && len(dom.V6) == 0) {
 			w.noData(zone, apexOff, sec, do, name) // name exists, no data of this type
 			break
 		}
-		c := state.Client{Addr: q.ecsAddr}
+		c := state.Client{Addr: q.ecsAddr, Again: w.again}
 		if !c.Addr.IsValid() {
 			c.Addr = src.Unmap()
 		}
@@ -328,11 +341,28 @@ func (w *worker) answer(req []byte, q *query, src netip.Addr, tcp bool) []byte {
 		}
 		w.first = addrs[0]
 		if do {
-			sigs, err := zone.Sec.AddrSigs(name, dom.TTL, addrs, time.Now())
+			var sigs [][]byte
+			var err error
+			if dom.Affinity && dom.MaxAnswers > 1 {
+				// The client's network picks one of very many sets. Otherwise
+				// a domain has no more sets than backends.
+				sigs, err = zone.Sec.ClientSigs(name, dom.TTL, addrs, time.Now(), !w.canWait && !tcp)
+				if tcp && errors.Is(err, dnssec.ErrNotSigned) {
+					// One at a time for all connections, or they would take
+					// the CPUs from the UDP readers.
+					w.srv.tcpSigning.Lock()
+					sigs, err = zone.Sec.ClientSigs(name, dom.TTL, addrs, time.Now(), true)
+					w.srv.tcpSigning.Unlock()
+				}
+			} else {
+				sigs, err = zone.Sec.AddrSigs(name, dom.TTL, addrs, time.Now())
+			}
+			if errors.Is(err, dnssec.ErrNotSigned) {
+				w.unsignedYet = true
+				return nil
+			}
 			if err != nil {
-				w.an, w.out = 0, w.out[:max(q.qEnd, headerLen)]
-				w.ede, w.edeText = edeOther, "signing failed"
-				return w.finish(q, rcodeServFail, false, tcp)
+				return w.unsigned(q, tcp)
 			}
 			w.addSigs(0xC000|headerLen, dom.TTL, sigs, &w.an)
 		}
@@ -355,9 +385,31 @@ func (w *worker) answer(req []byte, q *query, src netip.Addr, tcp bool) []byte {
 		w.addSet(0xC000|headerLen, q.qtype, w.keySet(q, sec), do)
 	case sec != nil && sec.Extra[string(name)][q.qtype] != nil:
 		w.addSet(0xC000|headerLen, q.qtype, sec.Extra[string(name)][q.qtype], do) // RFC 9615 signal
-	case dom != nil || apex || snap.IsENT(name) || sec != nil && sec.Exists(name):
+	case set != nil:
+		// No addresses of the targets in the additional section, which RFC
+		// 2782 and RFC 9460 4.1 suggest: a steered address depends on the
+		// client's network, and nothing in that section may (RFC 7871 7.3.1).
+		live := set.Live()
+		for i, rd := range set.RRs {
+			if live>>i&1 == 1 {
+				w.addRR(0xC000|headerLen, set.Type, set.TTL, rd)
+				w.an++
+			}
+		}
+		if do {
+			sigs, err := zone.Sec.SetSigs(&set.Set, live, time.Now())
+			if err != nil {
+				return w.unsigned(q, tcp)
+			}
+			w.addSigs(0xC000|headerLen, set.TTL, sigs, &w.an)
+		}
+	case dom != nil || apex || snap.Exists(name) || sec != nil && sec.Exists(name):
 		w.noData(zone, apexOff, sec, do, name) // NODATA (RFC 2308 2.2)
 	default:
+		if n := snap.AgentLen(name, q.labels[:q.nLabels]); n > 0 {
+			w.errorReport(q, zone, name[:len(name)-n], tcp)
+			break
+		}
 		w.negativeSOA(zone, apexOff) // NXDOMAIN (RFC 2308 2.1)
 		if do {
 			w.addSigs(apexPtr, zone.NegTTL, sec.SOA.Sigs, &w.ns)
@@ -372,6 +424,13 @@ func (w *worker) answer(req []byte, q *query, src netip.Addr, tcp bool) []byte {
 		return w.finish(q, rcodeNXDomain, true, tcp)
 	}
 	return w.finish(q, rcodeSuccess, true, tcp)
+}
+
+// unsigned answers SERVFAIL in place of data that could not be signed.
+func (w *worker) unsigned(q *query, tcp bool) []byte {
+	w.an, w.out = 0, w.out[:max(q.qEnd, headerLen)]
+	w.ede, w.edeText = edeOther, "signing failed"
+	return w.finish(q, rcodeServFail, false, tcp)
 }
 
 // keySet returns the apex DNSKEY, CDS or CDNSKEY RRset asked for, or nil
@@ -466,6 +525,7 @@ func (w *worker) finish(q *query, rcode int, aa bool, tcp bool) []byte {
 			w.out = w.out[:max(q.qEnd, headerLen)]
 		}
 	}
+	slip = slip || w.prove && rcode != rcodeBadCookie
 	limit := 65535
 	if !tcp {
 		limit = minUDP
@@ -491,6 +551,11 @@ func (w *worker) finish(q *query, rcode int, aa bool, tcp bool) []byte {
 			extra -= 6 + len(w.edeText) // RFC 8914 3: drop EDE first when space is short
 			w.ede = -1
 		}
+		if n := 4 + len(w.report); w.report != nil && len(w.out)+extra+n > limit {
+			w.report = nil // never at the cost of the answer
+		} else if w.report != nil {
+			extra += n
+		}
 	}
 	tc := false
 	if slip || len(w.out)+extra > limit {
@@ -512,6 +577,9 @@ func (w *worker) finish(q *query, rcode int, aa bool, tcp bool) []byte {
 		}
 		size := uint16(w.srv.opts.MaxUDPSize)
 		rdlen := w.optionsLen(q, haveCookie, tcp)
+		if w.report != nil {
+			rdlen += 4 + len(w.report)
+		}
 		w.out = append(w.out, 0, 0, typeOPT, byte(size>>8), byte(size), byte(rcode>>4), 0, flags, 0, byte(rdlen>>8), byte(rdlen))
 		if q.ecsLen > 0 {
 			// RFC 7871 7.2.1: echo FAMILY, SOURCE PREFIX-LENGTH and ADDRESS,
@@ -540,6 +608,9 @@ func (w *worker) finish(q *query, rcode int, aa bool, tcp bool) []byte {
 		if w.ede >= 0 {
 			w.out = append(w.out, 0, optEDE, byte((2+len(w.edeText))>>8), byte(2+len(w.edeText)), byte(w.ede>>8), byte(w.ede))
 			w.out = append(w.out, w.edeText...)
+		}
+		if w.report != nil {
+			w.out = appendOption(w.out, optReport, w.report) // RFC 9567 6.2: unsolicited, once
 		}
 	}
 

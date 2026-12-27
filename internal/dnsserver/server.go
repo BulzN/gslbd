@@ -2,11 +2,11 @@
 //
 // Concurrency model:
 //   - UDP: on Linux, one SO_REUSEPORT socket per GOMAXPROCS, each drained by
-//     its own goroutine with recvmmsg/sendmmsg batches on the netpoller, so
-//     the kernel spreads packets across cores and no socket is shared.
-//     Elsewhere one socket is drained by GOMAXPROCS goroutines. Either way
-//     each goroutine owns its buffers: no channel hand-off, no pool round
-//     trip, no allocation per packet.
+//     its own goroutine with recvmmsg/sendmmsg batches. The CPU that
+//     receives a packet answers it, and idle readers help the ones that are
+//     behind (see readers). Elsewhere one socket is drained by GOMAXPROCS
+//     goroutines. Either way each goroutine owns its buffers: no channel
+//     hand-off, no pool round trip, no allocation per packet.
 //   - TCP: a goroutine per connection, capped by a semaphore, with an idle
 //     deadline, and buffers from a sync.Pool.
 //   - State: one atomic pointer load per query (see package state).
@@ -23,7 +23,6 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,6 +58,7 @@ type Server struct {
 	wg         sync.WaitGroup // TCP goroutines
 	udpWG      sync.WaitGroup // UDP readers
 	closing    atomic.Bool    // readers finish their batch and stop
+	tcpSigning sync.Mutex     // held by the connection whose answer is being signed
 	qlog       *querylog.Hub
 	queueDelay telemetry.Histogram
 	rrl        *rrl.Limiter // nil when rate limiting is off
@@ -68,7 +68,10 @@ type Server struct {
 	conns     map[net.Conn]struct{}
 	perSource map[netip.Addr]int
 	bound     map[string]Sockets
+	readers   []*readers
 	closed    bool
+
+	reportLogged atomic.Int64 // health.Mono of the last error report logged
 }
 
 // shard is the counter set of one goroutine. Atomic adds on a shard nobody
@@ -79,7 +82,9 @@ type shard struct {
 	dropped   [len(dropNames)]atomic.Uint64  // by drop reason
 	truncated atomic.Uint64
 	allDown   atomic.Uint64
-	limited   [3]atomic.Uint64 // RRL actions: drop, slip, badcookie
+	limited   [3]atomic.Uint64                // RRL actions: drop, slip, badcookie
+	helped    atomic.Uint64                   // queries taken from the socket of a reader that was behind
+	reports   [len(reportNames)]atomic.Uint64 // RFC 9567 error reports, by class
 	_         [128]byte
 }
 
@@ -90,9 +95,11 @@ const (
 	dropTCPCapacity        // TCP connection refused at max_tcp_conns
 	dropStale              // waited longer than shed_after in the socket buffer
 	dropSendBuffer         // the reply found the socket send buffer full
+	dropSendError          // the kernel refused the reply: no route, a firewall
+	dropSigning            // more new signatures asked for than this host can make
 )
 
-var dropNames = [...]string{"malformed", "response", "tcp_capacity", "stale", "send_buffer"}
+var dropNames = [...]string{"malformed", "response", "tcp_capacity", "stale", "send_buffer", "send_error", "signing"}
 
 // RRL actions, for metrics.
 const (
@@ -131,7 +138,7 @@ func New(snap *atomic.Pointer[state.Snapshot], opts Options, log *slog.Logger) *
 // Sockets are the listening sockets of one configured address. They can be
 // handed to a new process for a zero-loss upgrade.
 type Sockets struct {
-	UDP []*net.UDPConn
+	UDP []*UDPSocket
 	TCP *net.TCPListener
 }
 
@@ -141,7 +148,7 @@ type Sockets struct {
 // address fails fast. Inherited sockets for addresses no longer configured
 // are closed.
 func (s *Server) Start(addrs []string, inherited map[string]Sockets) error {
-	n := runtime.GOMAXPROCS(0)
+	n := udpWorkers(max(1, len(addrs)))
 	want := n // Linux: one SO_REUSEPORT socket per core
 	if !reusePort {
 		want = 1
@@ -186,12 +193,14 @@ func (s *Server) Start(addrs []string, inherited map[string]Sockets) error {
 	s.bound = bound
 	s.mu.Unlock()
 	for _, addr := range addrs {
-		s.serve(addr, bound[addr], max(1, n/len(bound[addr].UDP)))
+		if err := s.serve(addr, bound[addr], max(1, n/len(bound[addr].UDP))); err != nil {
+			return fmt.Errorf("udp %s: %w", addr, err)
+		}
 	}
 	return nil
 }
 
-func (s *Server) serve(addr string, socks Sockets, readers int) {
+func (s *Server) serve(addr string, socks Sockets, readers int) error {
 	local := socks.UDP[0].LocalAddr().String()
 	// A wildcard socket must learn each datagram's destination address to
 	// reply from it; otherwise the kernel picks the source by route, which
@@ -200,7 +209,7 @@ func (s *Server) serve(addr string, socks Sockets, readers int) {
 	if ap, err := netip.ParseAddrPort(local); err == nil && ap.Addr().IsUnspecified() {
 		pktinfo = true
 		for _, c := range socks.UDP {
-			if err := enablePktinfo(c); err != nil {
+			if err := c.enablePktinfo(); err != nil {
 				pktinfo = false
 				s.log.Warn("wildcard DNS bind without PKTINFO: on a host with several addresses, replies can leave from the wrong source; list explicit addresses", "addr", addr, "err", err)
 				break
@@ -208,23 +217,31 @@ func (s *Server) serve(addr string, socks Sockets, readers int) {
 		}
 	}
 	for _, c := range socks.UDP {
-		_ = c.SetReadBuffer(4 << 20) // absorb bursts; the kernel may cap it
+		c.setReadBuffer(4 << 20) // absorb bursts; the kernel may cap it
 		// The send buffer keeps the kernel default on purpose. Replies to
 		// sources forged inside an on-link prefix wait for ARP/ND; a large
 		// buffer lets every one of them into neighbour resolution, where
 		// forced garbage collection on a full table serialises all readers
 		// on its lock (measured: 2% of queries processed). A small buffer
 		// makes those replies fail fast with EAGAIN, which serveUDP drops.
-		for range readers {
-			w := newWorker(s, s.newShard())
-			w.qdelay = s.queueDelay.Shard()
-			s.udpWG.Add(1)
-			go s.serveUDP(c, w, pktinfo)
-		}
+	}
+	g, steered, err := newReaders(socks.UDP, readers)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.readers = append(s.readers, g)
+	s.mu.Unlock()
+	for i := range g.all {
+		w := newWorker(s, s.newShard())
+		w.qdelay = s.queueDelay.Shard()
+		s.udpWG.Add(1)
+		go s.serveUDP(g, i, w, pktinfo)
 	}
 	s.wg.Add(1)
 	go s.serveTCP(socks.TCP, s.shards[0])
-	s.log.Info("dns listening", "addr", local, "udp_sockets", len(socks.UDP), "udp_readers", len(socks.UDP)*readers, "pktinfo", pktinfo)
+	s.log.Info("dns listening", "addr", local, "udp_sockets", len(socks.UDP), "udp_readers", len(g.all), "cpu_steering", steered, "pktinfo", pktinfo)
+	return nil
 }
 
 func (socks Sockets) close() {
@@ -273,10 +290,12 @@ func (s *Server) Close() {
 	s.closing.Store(true)
 	bound := s.bound
 	s.bound = nil
+	groups := s.readers
+	s.readers = nil
+	for _, g := range groups {
+		g.wakeAll()
+	}
 	for _, socks := range bound {
-		for _, c := range socks.UDP {
-			_ = c.SetReadDeadline(time.Now()) // wake readers parked in the netpoller
-		}
 		if socks.TCP != nil {
 			_ = socks.TCP.Close() // the listening socket survives in a successor
 		}
@@ -286,6 +305,9 @@ func (s *Server) Close() {
 	}
 	s.mu.Unlock()
 	s.udpWG.Wait() // every datagram taken off a socket is answered
+	for _, g := range groups {
+		g.close()
+	}
 	for _, socks := range bound {
 		for _, c := range socks.UDP {
 			_ = c.Close()
@@ -296,21 +318,22 @@ func (s *Server) Close() {
 }
 
 // listenUDP opens n sockets on addr; n > 1 needs reusePort.
-func listenUDP(addr string, n int) ([]*net.UDPConn, error) {
-	conns := make([]*net.UDPConn, 0, n)
+func listenUDP(addr string, n int) ([]*UDPSocket, error) {
+	socks := make([]*UDPSocket, 0, n)
 	for range n {
+		var u *UDPSocket
 		pc, err := listenConfig.ListenPacket(context.Background(), "udp", addr)
+		if err == nil {
+			u, err = NewUDPSocket(pc.(*net.UDPConn)) // "udp" always yields *net.UDPConn
+		}
 		if err != nil {
-			for _, c := range conns {
-				_ = c.Close()
-			}
+			Sockets{UDP: socks}.close()
 			return nil, err
 		}
-		c := pc.(*net.UDPConn) // "udp" always yields *net.UDPConn
-		conns = append(conns, c)
-		addr = c.LocalAddr().String() // pin an ephemeral port for the others
+		socks = append(socks, u)
+		addr = u.LocalAddr().String() // pin an ephemeral port for the others
 	}
-	return conns, nil
+	return socks, nil
 }
 
 func (s *Server) newShard() *shard {
@@ -421,9 +444,11 @@ func (s *Server) serveConn(conn net.Conn, src netip.Addr) {
 		if resp == nil {
 			return
 		}
-		// resp aliases w.buf[2:], so prefix and message go out in one write.
-		binary.BigEndian.PutUint16(w.buf, uint16(len(resp)))
-		if _, err := conn.Write(w.buf[:2+len(resp)]); err != nil {
+		// resp aliases w.buf[2:] unless it outgrew it, so this copies nothing
+		// and prefix and message go out in one write.
+		msg := append(w.buf[:2], resp...)
+		binary.BigEndian.PutUint16(msg, uint16(len(resp)))
+		if _, err := conn.Write(msg); err != nil {
 			return
 		}
 	}
@@ -434,13 +459,14 @@ var rcodeNames = map[int]string{
 	rcodeNXDomain: "NXDOMAIN", rcodeNotImp: "NOTIMP", rcodeRefused: "REFUSED", rcodeBadVers: "BADVERS", rcodeBadCookie: "BADCOOKIE",
 }
 
-// Collect reports the DNS counters. Cardinality is fixed: 7 rcodes x 2
-// transports, 3 drop reasons, 2 singles. Shards are read, never locked.
+// Collect reports the DNS counters. Cardinality is fixed in code: rcodes x
+// transports, drop reasons, and so on. Shards are read, never locked.
 func (s *Server) Collect(add func(telemetry.Metric)) {
 	var rcodes [2][rcodeMax + 1]uint64
 	var dropped [len(dropNames)]uint64
-	var truncated, allDown uint64
+	var truncated, allDown, helped uint64
 	var limited [3]uint64
+	var reports [len(reportNames)]uint64
 	s.mu.Lock()
 	for _, st := range s.shards {
 		for t := range rcodes {
@@ -453,8 +479,12 @@ func (s *Server) Collect(add func(telemetry.Metric)) {
 		}
 		truncated += st.truncated.Load()
 		allDown += st.allDown.Load()
+		helped += st.helped.Load()
 		for i := range limited {
 			limited[i] += st.limited[i].Load()
+		}
+		for i := range reports {
+			reports[i] += st.reports[i].Load()
 		}
 	}
 	s.mu.Unlock()
@@ -480,6 +510,12 @@ func (s *Server) Collect(add func(telemetry.Metric)) {
 		rl[i] = telemetry.Point{Attrs: []telemetry.Attr{{Key: "action", Value: n}}, Value: int64(limited[i])} //nolint:gosec // counters fit
 	}
 	add(telemetry.Metric{Name: "gslb.dns.ratelimited", Unit: "{response}", Help: "Responses limited by RRL, by action.", Kind: telemetry.Sum, Points: rl})
+	rep := make([]telemetry.Point, len(reportNames))
+	for i, n := range reportNames {
+		rep[i] = telemetry.Point{Attrs: []telemetry.Attr{{Key: "error", Value: n}}, Value: int64(reports[i])} //nolint:gosec // counters fit
+	}
+	add(telemetry.Metric{Name: "gslb.dns.error_reports", Unit: "{report}", Help: "Errors that resolvers reported with the zones that name this server as their agent (RFC 9567): dnssec (could not validate), network (could not reach the servers), other.", Kind: telemetry.Sum, Points: rep})
+	add(telemetry.Metric{Name: "gslb.dns.helped", Unit: "{query}", Help: "UDP queries answered by another CPU than the one they were steered to, because that one was behind (Linux). A high share means that the NIC spreads packets unevenly.", Kind: telemetry.Sum, Points: []telemetry.Point{{Value: int64(helped)}}}) //nolint:gosec // counters fit
 	add(telemetry.Metric{Name: "gslb.dns.queue.delay", Unit: "s", Help: "Time UDP queries waited in the kernel socket buffer (Linux).", Kind: telemetry.ExpHistogram,
 		Points: []telemetry.Point{{Hist: s.queueDelay.Point()}}})
 	add(telemetry.Metric{Name: "gslb.dns.no_backend", Unit: "{response}", Help: "SERVFAIL answers because no backend could be answered.", Kind: telemetry.Sum, Points: []telemetry.Point{{Value: int64(allDown)}}}) //nolint:gosec // counters fit

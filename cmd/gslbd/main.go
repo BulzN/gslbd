@@ -106,7 +106,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	d := &daemon{log: log, checker: health.NewChecker(cfg.Health.MaxInFlight, log), resign: make(chan struct{}, 1), pins: pins, peerDown: map[string]bool{}}
+	d := &daemon{log: log, checker: health.NewChecker(cfg.Health.MaxInFlight, log), resign: make(chan struct{}, 1), pins: pins, token: cfg.Lifecycle.AdminToken, peerDown: map[string]bool{}, shareDown: map[string]bool{}}
 	defer d.checker.Close()
 	reg := &telemetry.Registry{}
 	reg.Register(d.checker.Collect)
@@ -127,6 +127,10 @@ func run() error {
 	case <-time.After(cfg.Health.StartupWait.D()):
 		log.Warn("startup wait elapsed before every first probe finished")
 	}
+
+	// Before the first answer: a node that was away must not send clients to a
+	// machine that was taken out in the meantime.
+	d.share(shareStartTimeout)
 
 	opts := dnsserver.Options{
 		MaxUDPSize:           cfg.DNS.MaxUDPSize,
@@ -167,6 +171,10 @@ func run() error {
 		reg.Register(tap.Collect)
 		log.Info("dnstap export", "address", a)
 	}
+	// From the first answer on, a signal must not simply end the process: by
+	// default SIGHUP and SIGTERM do. They are handled once everything runs.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGHUP, sigUpgrade, syscall.SIGINT, syscall.SIGTERM)
 	if err := dns.Start(cfg.Listen.DNS, inheritedDNS); err != nil {
 		return err
 	}
@@ -211,6 +219,7 @@ func run() error {
 
 	stopQuorum := make(chan struct{})
 	go d.quorumLoop(stopQuorum)
+	go d.shareLoop(stopQuorum)
 	defer close(stopQuorum)
 
 	var isReady atomic.Bool
@@ -257,8 +266,6 @@ func run() error {
 	log.Info("gslbd started", "admin", admLn.Addr().String(), "domains", len(cfg.Domains), "pid", os.Getpid(), "fips140", fips140.Enabled())
 	in.signalReady()
 
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGHUP, sigUpgrade, syscall.SIGINT, syscall.SIGTERM)
 	var watch <-chan time.Time
 	if wi := cfg.Lifecycle.WatchInterval.D(); wi > 0 {
 		t := time.NewTicker(wi)
@@ -333,17 +340,20 @@ loop:
 // is kept, compiled and checked, so switching back to a previous one is
 // instant and needs no file. mu serialises SIGHUP reloads with API calls.
 type daemon struct {
-	log       *slog.Logger
-	checker   *health.Checker
-	snap      atomic.Pointer[state.Snapshot]
-	reloads   [2]atomic.Uint64                 // applied, rejected
-	peerReads [2]atomic.Uint64                 // quorum reads of a peer: ok, failed
-	peerDown  map[string]bool                  // peers whose last read failed; quorumLoop only
-	xdp       atomic.Pointer[xdpfilter.Filter] // nil when off or handed over
-	secrets   cookieSecrets                    // the DNS server's cookie secrets, fixed at start
-	resign    chan struct{}                    // wakes the DNSSEC loop when a snapshot is applied
-	pins      *state.Pins                      // operator overrides, shared by every generation
-	seen      atomic.Value                     // digest of the configuration file last read
+	log        *slog.Logger
+	checker    *health.Checker
+	snap       atomic.Pointer[state.Snapshot]
+	reloads    [2]atomic.Uint64                 // applied, rejected
+	peerReads  [2]atomic.Uint64                 // quorum reads of a peer: ok, failed
+	peerDown   map[string]bool                  // peers whose last read failed; quorumLoop only
+	shareReads [2]atomic.Uint64                 // reads of a peer's overrides: ok, failed
+	shareDown  map[string]bool                  // peers whose last such read failed; shareLoop only
+	token      string                           // the admin token, fixed at start
+	xdp        atomic.Pointer[xdpfilter.Filter] // nil when off or handed over
+	secrets    cookieSecrets                    // the DNS server's cookie secrets, fixed at start
+	resign     chan struct{}                    // wakes the DNSSEC loop when a snapshot is applied
+	pins       *state.Pins                      // operator overrides, shared by every generation
+	seen       atomic.Value                     // digest of the configuration file last read
 
 	mu     sync.Mutex
 	gen    uint64       // last generation id handed out
@@ -354,10 +364,11 @@ type daemon struct {
 const keepGenerations = 5
 
 type generation struct {
-	id     uint64
-	loaded time.Time
-	digest string // sha256 of the source file, for "what is running?"
-	cfg    *config.Config
+	id      uint64
+	loaded  time.Time
+	digest  string // sha256 of the source file, for "what is running?"
+	answers string // config.Digest
+	cfg     *config.Config
 }
 
 func (d *daemon) collect(add func(telemetry.Metric)) {
@@ -366,6 +377,10 @@ func (d *daemon) collect(add func(telemetry.Metric)) {
 		Points: []telemetry.Point{{Attrs: attr("applied"), Value: int64(d.reloads[0].Load())}, {Attrs: attr("rejected"), Value: int64(d.reloads[1].Load())}}}) //nolint:gosec // small
 	add(telemetry.Metric{Name: "gslb.quorum.peer_reads", Unit: "{read}", Help: "Reads of a peer's probe verdicts (health.peers) by result. A failed read is an abstention.", Kind: telemetry.Sum,
 		Points: []telemetry.Point{{Attrs: attr("ok"), Value: int64(d.peerReads[0].Load())}, {Attrs: attr("failed"), Value: int64(d.peerReads[1].Load())}}}) //nolint:gosec // small
+	add(telemetry.Metric{Name: "gslb.config.info", Unit: "1", Help: "Always 1. The digest covers what decides the answers (zones, domains, records, checks, topology), so nodes that should answer alike have the same one.", Kind: telemetry.Gauge,
+		Points: []telemetry.Point{{Attrs: []telemetry.Attr{{Key: "digest", Value: d.running().answers}}, Value: 1}}})
+	add(telemetry.Metric{Name: "gslb.override.peer_reads", Unit: "{read}", Help: "Reads of a peer's operator overrides (health.share_overrides) by result.", Kind: telemetry.Sum,
+		Points: []telemetry.Point{{Attrs: attr("ok"), Value: int64(d.shareReads[0].Load())}, {Attrs: attr("failed"), Value: int64(d.shareReads[1].Load())}}}) //nolint:gosec // small
 }
 
 // apply makes cfg the running configuration as a new generation.
@@ -377,7 +392,7 @@ func (d *daemon) apply(cfg *config.Config, digest string) (<-chan struct{}, erro
 		return nil, err
 	}
 	d.gen++
-	d.gens = append(d.gens, generation{id: d.gen, loaded: time.Now(), digest: digest, cfg: cfg})
+	d.gens = append(d.gens, generation{id: d.gen, loaded: time.Now(), digest: digest, answers: cfg.Digest(), cfg: cfg})
 	if len(d.gens) > keepGenerations {
 		d.gens = d.gens[1:]
 	}
@@ -422,6 +437,9 @@ func (d *daemon) activate(cfg *config.Config, id uint64) (<-chan struct{}, error
 		// Quote so a newline in operator configuration cannot forge a second log line.
 		d.log.Warn("configuration advice", "detail", strconv.Quote(a)) //nolint:gosec // G706, operator configuration, quoted
 	}
+	if cfg.Health.ShareOverrides && len(d.token) < admin.MinSharedToken {
+		return nil, fmt.Errorf("health.share_overrides: needs an admin token of at least %d characters, the same on every node (openssl rand -hex 16)", admin.MinSharedToken)
+	}
 	statuses, ready := d.checker.Sync(state.Targets(cfg))
 	on := len(cfg.Health.Peers) > 0
 	for _, st := range statuses {
@@ -432,6 +450,7 @@ func (d *daemon) activate(cfg *config.Config, id uint64) (<-chan struct{}, error
 		return nil, err
 	}
 	d.snap.Store(s)
+	d.pins.Share(cfg.Health.ShareOverrides)
 	select {
 	case d.resign <- struct{}{}: // the new snapshot's keys may have earlier events
 	default:

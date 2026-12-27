@@ -51,7 +51,7 @@ func TestChainAgreesWithSimulation(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	g := NewGilbert(0.2, 4)
 	const fall, rise, runs = 4, 3, 40000
-	var toFall, toRise float64
+	var toFall, toRise, lost float64
 	for range runs {
 		bad := false // just succeeded
 		run, n := 0, 0
@@ -79,6 +79,7 @@ func TestChainAgreesWithSimulation(t *testing.T) {
 			}
 			if bad {
 				run = 0
+				lost++
 			} else {
 				run++
 			}
@@ -87,6 +88,7 @@ func TestChainAgreesWithSimulation(t *testing.T) {
 	}
 	near(t, "ToFall", toFall/runs, g.ToFall(fall), 0.03)
 	near(t, "ToRise", toRise/runs, g.ToRise(rise), 0.03)
+	near(t, "LostToRise", lost/runs, g.LostToRise(rise), 0.03)
 }
 
 func TestCusumIncrements(t *testing.T) {

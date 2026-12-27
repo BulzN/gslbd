@@ -58,6 +58,9 @@ import (
 		max_in_flight?: int & >=1
 		startup_wait?:  #Duration
 		peers?: [...string & =~"^https?://"]
+		// Take over the overrides set on the peers. Needs the same admin
+		// token, of at least 32 characters, on every node.
+		share_overrides?: bool
 	}
 	telemetry?: {
 		otlp_endpoint?:   "" | =~"^https?://"
@@ -109,6 +112,7 @@ import (
 		database?: string
 	}
 	domains?: [...#Domain]
+	records?: [...#Record]
 }
 
 #Zone: {
@@ -131,6 +135,8 @@ import (
 		remove_ds?:          bool
 		csync?:              bool
 	}
+	// RFC 9567 agent domain: where resolvers report errors with this zone.
+	error_reports?: #Name
 }
 
 #Check: {
@@ -163,6 +169,15 @@ import (
 	countries?: [...=~"^[A-Za-z]{2}$"]
 	continents?: [...=~"^(?i)(AF|AN|AS|EU|NA|OC|SA)$"]
 	fallback?: [...string]
+}
+
+// One RRset of ordinary data. An entry of data is what follows the type in a
+// zone file, with every name in full.
+#Record: {
+	name: #Name
+	type: =~"^[A-Za-z0-9-]+$"
+	ttl?: #TTL
+	data: [string & !="", ...string & !=""]
 }
 
 #Domain: {

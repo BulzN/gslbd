@@ -67,7 +67,11 @@ func inherit() (*inheritance, error) {
 			if err != nil {
 				return nil, fmt.Errorf("inherit udp %s: %w", addr, err)
 			}
-			socks.UDP = append(socks.UDP, pc.(*net.UDPConn)) //nolint:forcetypeassert // a UDP socket was passed
+			u, err := dnsserver.NewUDPSocket(pc.(*net.UDPConn)) //nolint:forcetypeassert // a UDP socket was passed
+			if err != nil {
+				return nil, fmt.Errorf("inherit udp %s: %w", addr, err)
+			}
+			socks.UDP = append(socks.UDP, u)
 		}
 		l, err := fileListener(fds.TCP)
 		if err != nil {

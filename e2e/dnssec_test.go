@@ -6,7 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -314,5 +318,169 @@ domains: [{name: app.gslb.test, ttl: 2, backends: [{addr: 192.0.2.1}]}]
 		}
 		return nil
 	})
+	d.stop(5 * time.Second)
+}
+
+// With affinity and several answers, the client's network picks the set, so
+// one client that varies its EDNS Client Subnet asks for a new signature with
+// every query. All of them must be answered and valid, before and after the
+// cache of signatures has filled up and started again.
+func TestDNSSECManyAnswerSets(t *testing.T) {
+	dir := t.TempDir()
+	var ys []string
+	for i := range 40 {
+		ys = append(ys, fmt.Sprintf("{addr: 192.0.2.%d}", i+1))
+	}
+	domains := "domains:\n  - {name: app.gslb.test, affinity: client, max_answers: 4, backends: [" + strings.Join(ys, ", ") + "]}\n"
+	plain := filepath.Join(dir, "plain.yaml")
+	if err := os.WriteFile(plain, []byte("listen: {dns: [\"127.0.0.1:1\"], admin: \"127.0.0.1:1\"}\n"+fmt.Sprintf(signedZones, "", "")+domains), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	csk := genKey(t, plain, dir, "gslb.test", "-ksk")
+	d := startDaemon(t, fmt.Sprintf(signedZones, fmt.Sprintf(", dnssec: {keys: [%q]}", csk), "")+domains)
+	key := keyOf(t, csk)
+
+	const workers, each = 32, 800 // 25,600 networks, more than the 16,384 sets that are kept
+	var mu sync.Mutex
+	sets := map[string]bool{}
+	errs := make(chan error, workers)
+	for w := range workers {
+		go func() {
+			errs <- func() error {
+				network := "udp"
+				if w%8 == 0 { // these are signed one at a time
+					network = "tcp"
+				}
+				c, err := dns.Dial(network, d.DNS)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = c.Close() }()
+				for i := range each {
+					n := w*each + i
+					m := withECS(q("app.gslb.test", dns.TypeA), fmt.Sprintf("10.%d.%d.0/24", n>>8, n&255))
+					m.IsEdns0().SetDo()
+					_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+					if err := c.WriteMsg(m); err != nil {
+						return err
+					}
+					r, err := c.ReadMsg()
+					if err != nil {
+						return fmt.Errorf("query %d: %w", n, err)
+					}
+					var rrs []dns.RR
+					var sig *dns.RRSIG
+					var ips []string
+					for _, rr := range r.Answer {
+						if s, ok := rr.(*dns.RRSIG); ok {
+							sig = s
+						} else {
+							rrs, ips = append(rrs, rr), append(ips, rr.(*dns.A).A.String())
+						}
+					}
+					if len(rrs) != 4 || sig == nil {
+						return fmt.Errorf("query %d: %d addresses, signature %v", n, len(rrs), sig != nil)
+					}
+					if err := sig.Verify(key, rrs); err != nil {
+						return fmt.Errorf("query %d: %w", n, err)
+					}
+					sort.Strings(ips)
+					mu.Lock()
+					sets[strings.Join(ips, " ")] = true
+					mu.Unlock()
+				}
+				return nil
+			}()
+		}()
+	}
+	for range workers {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("%d different sets in %d answers", len(sets), workers*each)
+	if len(sets) <= 16384 {
+		t.Fatalf("%d sets do not fill the cache, the test proves nothing", len(sets))
+	}
+	d.stop(5 * time.Second)
+}
+
+// TestSigningWaits: clients that need new signatures do not hold up the others.
+// gslbd is stopped while 300 of their queries arrive and then an ordinary one,
+// and it has one reader. The ordinary query must be answered long before the
+// signatures are done, and each of those must still come.
+func TestSigningWaits(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the queue is part of the Linux readers")
+	}
+	dir := t.TempDir()
+	var ys []string
+	for i := range 40 {
+		ys = append(ys, fmt.Sprintf("{addr: 192.0.2.%d}", i+1))
+	}
+	domains := "domains:\n  - {name: app.gslb.test, backends: [{addr: 198.51.100.1}]}\n" +
+		"  - {name: many.gslb.test, affinity: client, max_answers: 4, backends: [" + strings.Join(ys, ", ") + "]}\n"
+	plain := filepath.Join(dir, "plain.yaml")
+	if err := os.WriteFile(plain, []byte("listen: {dns: [\"127.0.0.1:1\"], admin: \"127.0.0.1:1\"}\n"+fmt.Sprintf(signedZones, "", "")+domains), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	csk := genKey(t, plain, dir, "gslb.test", "-ksk")
+	d := startDaemonWith(t, fmt.Sprintf(signedZones, fmt.Sprintf(", dnssec: {keys: [%q]}", csk), "")+domains,
+		func(c *exec.Cmd) { c.Env = append(c.Env, "GOMAXPROCS=1") })
+	key := keyOf(t, csk)
+	c, err := net.Dial("udp", d.DNS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.(*net.UDPConn).SetReadBuffer(4 << 20)
+
+	_ = d.cmd.Process.Signal(syscall.SIGSTOP)
+	const n = 300
+	for i := range n {
+		m := withECS(q("many.gslb.test", dns.TypeA), fmt.Sprintf("10.%d.%d.0/24", i>>8, i&255))
+		m.IsEdns0().SetDo()
+		if i%2 == 1 { // a long query must not get around the queue
+			m.IsEdns0().Option = append(m.IsEdns0().Option, &dns.EDNS0_PADDING{Padding: make([]byte, 1000)})
+		}
+		if _, err := c.Write(pack(t, m)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.Write(pack(t, q("app.gslb.test", dns.TypeA))); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.cmd.Process.Signal(syscall.SIGCONT)
+
+	before, signed := -1, 0
+	for buf := make([]byte, 4096); signed < n || before < 0; {
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		k, err := c.Read(buf)
+		if err != nil {
+			t.Fatalf("%d of %d signed answers, ordinary one after %d: %v", signed, n, before, err)
+		}
+		r := new(dns.Msg)
+		if err := r.Unpack(buf[:k]); err != nil {
+			t.Fatal(err)
+		}
+		if r.Question[0].Name == "app.gslb.test." {
+			before = signed
+			continue
+		}
+		if len(r.Answer) != 5 {
+			t.Fatalf("%d records, want 4 addresses and a signature", len(r.Answer))
+		}
+		if err := r.Answer[4].(*dns.RRSIG).Verify(key, r.Answer[:4]); err != nil {
+			t.Fatal(err)
+		}
+		signed++
+	}
+	t.Logf("the ordinary query was answered after %d of %d signatures", before, n)
+	if before > n/4 {
+		t.Fatalf("the ordinary query waited for %d of %d signatures", before, n)
+	}
+	if got := d.metric(`gslb_dns_dropped_total{reason="signing"}`); got != 0 {
+		t.Fatalf("%v queries dropped", got)
+	}
 	d.stop(5 * time.Second)
 }
