@@ -3,16 +3,17 @@
 What gslbd was measured at outside one machine, how, and what the numbers do
 not show. Sections 1 to 5 were run on AWS in December 2026. The code is v0.3.0
 with the signature cache fix of section 3, unless a table says otherwise. Section
-6 and the end of section 3 are newer code on one machine, without a network.
+6 and the end of section 3 are v0.4.0 on one machine, without a network. **v0.4.0 has
+not been measured on a network card.**
 
 | Question | Answer |
 |---|---|
 | Does failover take as long as `-check` says? | Yes for a dead backend. Recovery took longer than it said, which is now corrected (section 1) |
 | Does a healthy backend go down as often as the model says? | Yes, within its error of 5% (section 2) |
 | Can one client slow the server down for all? | Yes, in a signed zone with `affinity: client` and several answers, up to v0.3.0. Fixed, and newer code also puts everybody else first (section 3) |
-| Is it as fast as other DNS servers? | Faster than Knot DNS, slower than gdnsd, level with NSD on plain answers and slower on signed ones (section 4) |
-| Does it scale with cores? | Yes up to 5 cores. From 6 on the 8 queues of the NIC are the limit, and NSD passes it (section 5) |
-| Is the rewritten packet path faster? | On loopback, yes, by 13% to 61%. Not measured on a NIC (section 6) |
+| Is it as fast as other DNS servers? | v0.3.0 is faster than Knot DNS, slower than gdnsd, level with NSD on plain answers and slower on signed ones (section 4) |
+| Does it scale with cores? | v0.3.0 does up to 5 cores. From 6 on the 8 queues of the NIC are the limit, and NSD passes it (section 5) |
+| Is v0.4.0 faster than v0.3.0? | On loopback, yes, by 12% to 44%. Not measured on a NIC (section 6) |
 
 ## 1. Time to fail over
 
@@ -243,39 +244,44 @@ What would help is to have the CPU that received a packet also answer it. That i
 now built (section 6). At 8 cores 16% of the CPU was idle, so it can gain at most
 about 1.2x there.
 
-## 6. After the packet path was rewritten, on loopback
+## 6. v0.4.0 against v0.3.0, on loopback
 
-Since then gslbd waits for packets in its own threads, one pinned to each CPU. A
+Since v0.4.0 gslbd waits for packets in its own threads, one pinned to each CPU. A
 small BPF program gives each packet to the thread of the CPU that received it, and
 a thread with nothing to do takes packets from one that is behind.
 
 **No network card was involved, so this says nothing about the rate of a real one.**
 dnsperf ran on the same machine (a virtual machine with 10 ARM cores, kernel
-7.3), on other CPUs than the server, with 4,000 queries waiting at any time.
-`scripts/compare/loopback.py` told the kernel which CPUs take the packets, as the
-queues of a card would. Seven runs of 1 s for each server, in random order. Medians
-in thousands of queries per second.
+7.3), on other CPUs than the server. `scripts/compare/loopback.py` told the kernel
+which CPUs take the packets, as the queues of a card would. Both binaries were built
+from their tags. Seven runs of 1 s for each, in random order. Medians in thousands
+of queries per second, with 4,000 queries waiting at any time and with 256.
 
-| Server CPUs | Packets arrive on | Clients | v0.3.0 | Now | gdnsd 3.8.2 | Now, to v0.3.0 | Now, to gdnsd |
-|---|---|---|---|---|---|---|---|
-| 2 | both | 1,000 | 852 | 1,165 | 953 | 1.37x | 1.22x |
-| 2 | one of them | 1,000 | 878 | 1,410 | 944 | 1.61x | 1.49x |
-| 2 | two other CPUs | 1,000 | 1,416 | 1,651 | 1,594 | 1.17x | 1.04x |
-| 4 | all four | 1,000 | 1,054 | 1,383 | 1,126 | 1.31x | 1.23x |
-| 4 | two of them | 1,000 | 1,291 | 1,677 | 1,297 | 1.30x | 1.29x |
-| 4 | two of them | 8 | 1,725 | 1,942 | 1,735 | 1.13x | 1.12x |
+| Server CPUs | Packets arrive on | Clients | v0.3.0, 4,000 waiting | v0.4.0 | Ratio | v0.3.0, 256 waiting | v0.4.0 | Ratio |
+|---|---|---|---|---|---|---|---|---|
+| 2 | both | 1,000 | 859 | 1,162 | 1.35x | 768 | 1,047 | 1.36x |
+| 2 | one of them | 1,000 | 951 | 1,371 | 1.44x | 735 | 980 | 1.33x |
+| 2 | two other CPUs | 1,000 | 1,163 | 1,675 | 1.44x | 784 | 918 | 1.17x |
+| 4 | all four | 1,000 | 1,040 | 1,387 | 1.33x | 688 | 975 | 1.42x |
+| 4 | two of them | 1,000 | 1,250 | 1,682 | 1.35x | 829 | 925 | 1.12x |
+| 4 | two of them | 8 | - | - | - | 1,210 | 1,443 | 1.19x |
 
-- **The rate rises more than the cost falls.** The CPU time of a query went from 17%
-  less to 14% more. Most of the gain is that CPUs no longer stand idle or wait for
-  each other.
-- **The runs of one server differ by up to a third** with two CPUs, and by up to 13%
-  with four. A small difference, such as the 1.04x, means nothing.
-- **At a low rate it is not cheaper.** The CPU time of a query is the same at 1,000
-  queries per second, 14% higher at 30,000 and 11% lower at 200,000.
-- gdnsd lost 0.1% of the queries, at the size of the socket buffer it chooses.
-  gslbd lost none.
-- Section 4 stands until this has run on a NIC. There gdnsd was 8% to 14% ahead of
-  v0.3.0, and here it is 0% to 13% ahead of it.
+- **The rate rises more than the cost falls.** The CPU time of a query went from 19%
+  less to 3% more with 4,000 waiting, and from 8% less to 42% more with 256. Most of the
+  gain is that CPUs no longer stand idle or wait for each other. On a card that
+  keeps every CPU busy, less of it may be left.
+- **The runs differ widely,** by up to half with 256 waiting. A small difference means nothing.
+- **At 30,000 and 200,000 queries per second the cost is the same,** within 8%. At 1,000 the
+  clock of the kernel is too coarse to tell.
+- Neither version lost a query. The last row has no value with 4,000 waiting, because
+  the eight client sockets were too small for that and dropped answers.
+
+**It does not rank different servers.** gdnsd 3.8.2 ran next to them. With 4,000 waiting
+it lost almost that many in every run, because its socket buffers are small, and
+a lost query keeps its place for a second. That measures the buffer and not the
+server. With 256 waiting it lost 0.01% at most, and v0.3.0 was between 11% slower and 18%
+faster than gdnsd, where on a NIC it was 7% to 12% slower every time. So section 4 is
+the only comparison with other servers, and it is about v0.3.0.
 
 ## 7. Not shown
 
@@ -306,8 +312,8 @@ scripts/failover/model.py timing kill.json
 scripts/compare/run.py --server root@SERVER --target ADDR --clients root@A,root@B compare --cores 1
 scripts/compare/run.py --server root@SERVER --target ADDR --clients root@A,root@B scale --max 8
 
-# 6. On an idle Linux host with dnsperf, and gdnsd if it should be compared, as root:
-scripts/compare/loopback.py --cpus 4 --arrive 0,1 v0.3.0=./gslbd-v0.3.0 now=./gslbd
+# 6. On an idle Linux host with dnsperf, as root, with --inflight 4000 and 256:
+scripts/compare/loopback.py --cpus 4 --arrive 0,1 v0.3.0=./gslbd-v0.3.0 v0.4.0=./gslbd
 ```
 
 `scripts/failover/main.go` says which names the nodes need. Raise `ulimit -n`

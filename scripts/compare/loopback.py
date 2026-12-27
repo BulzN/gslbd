@@ -5,21 +5,21 @@
 Every server gets the same CPUs, dnsperf gets the others, and the kernel is told
 which CPUs take the packets (receive packet steering on lo), as the interrupts of
 a network card would. That is what decides how much a server gains from answering
-on the CPU a packet arrived on. It is loopback: it ranks builds of one program,
-and says nothing about the rate a real network card allows.
+on the CPU a packet arrived on. It is loopback: it ranks builds of one program, not
+different servers, and says nothing about the rate a real network card allows.
 
     loopback.py --cpus 2 --arrive 0,1 old=./gslbd-old new=./gslbd
 
 Run as root, on a host with nothing else to do. Needs dnsperf.
 """
-import argparse, os, random, re, shutil, statistics, subprocess, tempfile, time
+import argparse, contextlib, os, random, re, shutil, statistics, subprocess, tempfile, time
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("servers", nargs="+", metavar="name=binary")
 ap.add_argument("--cpus", type=int, default=2, help="CPUs for the server, from 0 on")
 ap.add_argument("--arrive", default="0,1", help="CPUs that take the packets")
 ap.add_argument("--clients", type=int, default=1000, help="client sockets")
-ap.add_argument("--inflight", type=int, default=4000, help="queries waiting for an answer at any time")
+ap.add_argument("--inflight", type=int, default=256, help="queries waiting for an answer at any time; a lost one keeps its place for 1 s, so compare only servers that lose none")
 ap.add_argument("--runs", type=int, default=7)
 ap.add_argument("--seconds", type=int, default=1, help="length of one run")
 a = ap.parse_args()
@@ -84,6 +84,9 @@ procs, results = {}, {n: [] for n in commands}
 try:
     with open(rps, "w") as f:
         f.write(format(sum(1 << int(c) for c in a.arrive.split(",")), "x"))
+    with open(rps) as f:
+        if int(f.read().replace(",", ""), 16) != sum(1 << int(c) for c in a.arrive.split(",")):
+            raise SystemExit(f"the kernel does not let all of CPU {a.arrive} take packets (isolcpus?)")
     for name, (command, _) in commands.items():
         procs[name] = subprocess.Popen(["taskset", "-c", server_cpus] + command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(2)
@@ -99,9 +102,10 @@ finally:
     for p in procs.values():
         p.terminate()
         p.wait()
-    with open(rps, "w") as f:
-        f.write(before)
     shutil.rmtree(work)
+    with contextlib.suppress(OSError):  # with isolcpus the kernel clears it and still says EINVAL
+        with open(rps, "w") as f:
+            f.write(before)
 
 print(f"{a.cpus} server CPUs, packets arrive on CPU {a.arrive}, {a.clients} clients, {a.runs} runs of {a.seconds} s, medians")
 for name, r in results.items():

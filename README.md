@@ -1,5 +1,9 @@
 # gslbd
 
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18883/badge)](https://www.bestpractices.dev/projects/18883/passing)
+[![OpenSSF Baseline](https://www.bestpractices.dev/projects/18883/baseline)](https://www.bestpractices.dev/projects/18883/baseline-1)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/BulzN/gslbd/badge)](https://scorecard.dev/viewer/?uri=github.com/BulzN/gslbd)
+
 gslbd is an authoritative DNS server for a name that has more than one
 address. It answers with the addresses that are still up, and it can prefer
 a site closer to the client. A query does no heap allocation. That figure
@@ -592,15 +596,14 @@ restating before anyone builds for it.
 Loopback flatters the per-core figure, there's no NIC driver, no IRQs and no
 DMA.
 
-**Against others.** On the same NIC, cores and questions, gslbd is 8% to 20%
+**Against others, v0.3.0.** On the same NIC, cores and questions, it is 8% to 20%
 faster than Knot DNS on 1 and 4 cores. gdnsd is 8% to 14% faster than gslbd. NSD
 is level with it on plain A records and 3% to 17% faster on signed answers. On 8
 cores gslbd is behind gdnsd and NSD and level with Knot DNS. Everything ran on
 kernel sockets
-([docs/measurements.md](docs/measurements.md), sections 4 and 5). That was v0.3.0.
-The packet path has been rewritten since. On loopback it is 13% to 61% faster
-than v0.3.0 and 4% to 49% faster than gdnsd (section 6). It has not been measured
-on a NIC again, so the ranking above stands until it is.
+([docs/measurements.md](docs/measurements.md), sections 4 and 5).
+v0.4.0 has a new packet path. On loopback it is 12% to 44% faster than v0.3.0
+(section 6). It has not been measured on a NIC or against other servers.
 
 **What one node is measured at, on a physical NIC.** The server was an AWS
 `c6in.xlarge` (Xeon 8375C, 2 cores, 4 threads, `ena`, kernel 7.0). dnsperf ran

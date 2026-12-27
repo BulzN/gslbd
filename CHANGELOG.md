@@ -14,6 +14,7 @@ and say who is affected. A release cannot be built without its section here
   v0.3.0 answered 21 of 200 good ones in the test. Affected: v0.1.0 to v0.3.0
   on Linux, with any configuration. There is no setting that avoids it. A packet
   filter that drops UDP from port 0 does.
+  [GHSA-h5rh-3j6f-ffgv](https://github.com/BulzN/gslbd/security/advisories/GHSA-h5rh-3j6f-ffgv)
 - **One client could stop a signed zone.** Signing held one lock for each zone.
   With DNSSEC, `affinity: client` and `max_answers` above 1, a client that varies
   its EDNS Client Subnet asks for a new signature with every query. On 4 cores,
@@ -21,6 +22,7 @@ and say who is affected. A release cannot be built without its section here
   to v0.3.0 with those three settings together. Without upgrading, set
   `max_answers: 1` or remove `affinity`. Now nothing is locked, and queries that
   need a new signature wait in a line of their own, behind everybody else.
+  [GHSA-7535-jw5v-6284](https://github.com/BulzN/gslbd/security/advisories/GHSA-7535-jw5v-6284)
 - Releases are signed with Sigstore and carry SLSA provenance, and the image
   and tarballs hold the licenses of everything in the binary.
 
@@ -37,7 +39,7 @@ and say who is affected. A release cannot be built without its section here
 ### Changed
 
 - The Linux packet path keeps a packet on the CPU that received it, and a thread
-  with nothing to do helps one that is behind. On loopback that is 13% to 61% more
+  with nothing to do helps one that is behind. On loopback that is 12% to 44% more
   queries per second. It has not been measured on a network card.
 - A signed zone whose keys have ended keeps using its address signatures while they are
   valid. Before, every answer was then signed anew.

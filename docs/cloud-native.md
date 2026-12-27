@@ -110,4 +110,4 @@ person. They are listed so that nobody reads the total as a verdict.
 | Code-Review, Contributors | 0 | One maintainer. An approval by oneself is not a review |
 | Maintained | 0 until the repository is 90 days old | Age |
 | Signed-Releases | Grows with each release from v0.4.0 on | It looks at the last five, and the first ones are not signed |
-| CII-Best-Practices | 2 or more once the form at bestpractices.dev is begun | It counts the passing, silver and gold badges only. The Baseline is not looked at |
+| CII-Best-Practices | 2 while the form at [bestpractices.dev](https://www.bestpractices.dev/projects/18883/passing) is in progress, 5 with the passing badge | It counts the passing, silver and gold badges only. The Baseline is not looked at |
