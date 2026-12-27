@@ -7,12 +7,16 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +35,7 @@ type Config struct {
 	Zones   []Zone           `yaml:"zones"`
 	Checks  map[string]Check `yaml:"checks"`
 	Domains []Domain         `yaml:"domains"`
+	Records []Record         `yaml:"records"`
 
 	Telemetry Telemetry `yaml:"telemetry"`
 	Dnstap    Dnstap    `yaml:"dnstap"`
@@ -196,6 +201,11 @@ type Health struct {
 	// silent peers abstaining) report it down. Empty: the local probe is
 	// the only vote.
 	Peers []string `yaml:"peers"`
+	// ShareOverrides makes an override that an operator sets on one node hold
+	// on all of them: every node takes over the newer overrides of its peers,
+	// once a second. It needs the same admin token on every node, which proves
+	// that an answer comes from one of them.
+	ShareOverrides bool `yaml:"share_overrides"`
 }
 
 // Region is a set of client networks and, in order, the regions its clients
@@ -222,6 +232,12 @@ type Zone struct {
 	Minimum    uint32   `yaml:"minimum"` // negative caching TTL cap (RFC 2308)
 
 	DNSSEC *ZoneDNSSEC `yaml:"dnssec"` // nil: unsigned
+
+	// ErrorReports is the agent domain of RFC 9567: resolvers that fail to
+	// resolve or validate a name in this zone report it by asking for a name
+	// below the agent domain. When that lies in a zone served here, this
+	// server receives and counts the reports. Empty: none are asked for.
+	ErrorReports string `yaml:"error_reports"`
 }
 
 // ZoneDNSSEC signs a zone online (RFC 4033-4035). Keys are BIND-format
@@ -460,6 +476,7 @@ func (c *Config) applyDefaults() {
 		setDefault(&z.Expire, 604800)
 		setDefault(&z.Minimum, 60)
 		z.Hostmaster = canonical(z.Hostmaster)
+		z.ErrorReports = canonical(z.ErrorReports)
 		for j := range z.NS {
 			z.NS[j] = canonical(z.NS[j])
 		}
@@ -515,6 +532,11 @@ func (c *Config) applyDefaults() {
 			}
 		}
 	}
+	for i := range c.Records {
+		r := &c.Records[i]
+		r.Name = canonical(r.Name)
+		setDefault(&r.TTL, 30)
+	}
 }
 
 func (c *Config) validate() error {
@@ -544,6 +566,9 @@ func (c *Config) validate() error {
 		if !strings.HasPrefix(p, "http://") && !strings.HasPrefix(p, "https://") {
 			fail("health.peers %q: must be an http(s) URL", p)
 		}
+	}
+	if c.Health.ShareOverrides && len(c.Health.Peers) == 0 {
+		fail("health.share_overrides: needs health.peers")
 	}
 	if e := c.Telemetry.OTLPEndpoint; e != "" && !strings.HasPrefix(e, "http://") && !strings.HasPrefix(e, "https://") {
 		fail("telemetry.otlp_endpoint %q: must be an http(s) URL", e)
@@ -627,12 +652,7 @@ func (c *Config) validate() error {
 			if d.SignatureRefresh >= d.SignatureValidity {
 				fail("zone %q: dnssec.signature_refresh must be shorter than signature_validity", z.Name)
 			}
-			maxTTL := max(z.TTL, d.DNSKEYTTL, z.Minimum)
-			for _, dm := range c.Domains {
-				if c.ZoneOf(canonical(dm.Name)) == z.Name {
-					maxTTL = max(maxTTL, dm.TTL)
-				}
-			}
+			maxTTL := max(c.MaxTTL(&z), d.DNSKEYTTL)
 			if time.Duration(d.SignatureRefresh) < 2*time.Duration(maxTTL)*time.Second {
 				fail("zone %q: dnssec.signature_refresh %v must be at least twice the largest TTL in the zone (%d s), or resolvers may cache records past their signatures", z.Name, d.SignatureRefresh.D(), maxTTL)
 			}
@@ -664,7 +684,25 @@ func (c *Config) validate() error {
 			fail("domain %q: %v", d.Name, err)
 		}
 	}
+	c.validateRecords(seen, fail)
+	c.validateErrorReports(seen, fail)
 	return errors.Join(errs...)
+}
+
+// MaxTTL is the largest TTL of any data in the zone, keys not counted.
+func (c *Config) MaxTTL(z *Zone) uint32 {
+	m := max(z.TTL, z.Minimum)
+	for i := range c.Domains {
+		if d := &c.Domains[i]; c.ZoneOf(d.Name) == z.Name {
+			m = max(m, d.TTL)
+		}
+	}
+	for i := range c.Records {
+		if r := &c.Records[i]; c.ZoneOf(r.Name) == z.Name {
+			m = max(m, r.TTL)
+		}
+	}
+	return m
 }
 
 func (c *Config) validateCheck(_ string, ch *Check) error {
@@ -873,7 +911,10 @@ type CheckMath struct {
 // The next probe starts an interval (+-10% jitter) after the previous one
 // ends, and a probe of a hung backend ends at its timeout, so
 // T_D = fall x (1.1 interval + timeout). Recovery waits at most for a
-// failing probe in flight, then rise probes: timeout + rise x 1.1 interval.
+// failing probe in flight, then rise probes that succeed just inside their
+// timeout: timeout + rise x (1.1 interval + timeout). Without the time of the
+// probes themselves the bound is wrong for a backend that is far away: at
+// 220 ms of round trip, recovery took up to 0.7 s longer (scripts/failover).
 //
 // Mistakes form a renewal process: a false down, then a stay down until rise
 // successes in a row, then up again. internal/qos solves the chain of the
@@ -894,7 +935,7 @@ func (ch Check) Math(p float64) CheckMath {
 	}
 	m := CheckMath{
 		DetectWorst:   time.Duration(fails) * (iv + ch.Timeout.D()),
-		RecoverWorst:  ch.Timeout.D() + time.Duration(ch.Rise)*iv,
+		RecoverWorst:  ch.Timeout.D() + time.Duration(ch.Rise)*(iv+ch.Timeout.D()),
 		FalseDownProb: math.Pow(p, float64(fails)),
 	}
 	if ch.FastInterval > 0 {
@@ -903,7 +944,7 @@ func (ch Check) Math(p float64) CheckMath {
 		// with fast_interval they are estimates, not exact.
 		fiv := time.Duration(float64(ch.FastInterval) * 1.1)
 		m.DetectWorst = iv + ch.Timeout.D() + time.Duration(fails-1)*(fiv+ch.Timeout.D())
-		m.RecoverWorst = ch.Timeout.D() + iv + time.Duration(ch.Rise-1)*fiv
+		m.RecoverWorst = ch.Timeout.D() + iv + time.Duration(ch.Rise-1)*fiv + time.Duration(ch.Rise)*ch.Timeout.D()
 	}
 	if p > 0 && p < 1 {
 		m.FalseDownMTBF, m.MistakeTime = ch.mistakes(qos.Independent(p))
@@ -915,17 +956,22 @@ func (ch Check) Math(p float64) CheckMath {
 }
 
 // mistakes returns the mean time between false downs and how long each lasts,
-// for a healthy backend whose probes are lost as g, at the normal pace.
+// for a healthy backend whose probes are lost as g, at the normal pace. A lost
+// probe takes its timeout before the next interval starts, which makes a stay
+// down longer. The time of a successful probe is not known here and not
+// counted.
 func (ch Check) mistakes(g qos.Gilbert) (between, lasts time.Duration) {
 	up := g.ToFall(ch.Fall)
 	if ch.Detector == "cusum" {
 		up = ch.Cusum.ToAlarm(g)
 	}
 	down := g.ToRise(ch.Rise)
-	probes := func(n float64) time.Duration {
-		return time.Duration(min(float64(ch.Interval)*n, float64(math.MaxInt64)))
-	}
-	return probes(up + down), probes(down)
+	return ch.pace(up+down, g.Loss()*(up+down)), ch.pace(down, g.LostToRise(ch.Rise))
+}
+
+// pace is the mean time that n probes take when lost of them time out.
+func (ch Check) pace(n, lost float64) time.Duration {
+	return time.Duration(min(float64(ch.Interval)*n+float64(ch.Timeout)*lost, float64(math.MaxInt64)))
 }
 
 // BurstRow is the time between false downs when the loss comes in bursts.
@@ -972,7 +1018,7 @@ func (ch Check) Gray(losses ...float64) []GrayRow {
 			up = ch.Cusum.ToAlarm(g)
 			served = ch.Cusum.Duty(g, ch.Rise)
 		}
-		rows = append(rows, GrayRow{Loss: q, Found: time.Duration(min(float64(ch.Interval)*up, float64(math.MaxInt64))), Served: served})
+		rows = append(rows, GrayRow{Loss: q, Found: ch.pace(up, q*up), Served: served})
 	}
 	return rows
 }
@@ -995,6 +1041,29 @@ func (c *Config) ClientVisible(d *Domain, p float64) (gone, back time.Duration, 
 // Advice lists settings that are valid but do not do what they seem to.
 func (c *Config) Advice() []string {
 	var out []string
+	for i := range c.Zones {
+		z := &c.Zones[i]
+		for _, ns := range z.NS {
+			if c.ZoneOf(ns) == "" {
+				continue // named elsewhere, cannot be looked at here
+			}
+			var v4, v6 bool
+			for j := range c.Domains {
+				if c.Domains[j].Name != ns {
+					continue
+				}
+				for _, b := range c.Domains[j].Backends {
+					v4, v6 = v4 || b.IP.Is4(), v6 || !b.IP.Is4()
+				}
+			}
+			switch {
+			case !v4 && !v6:
+				out = append(out, fmt.Sprintf("zone %s: name server %s lies in a zone served here, but no domain gives its addresses, so a resolver that asks for them learns that it does not exist.", z.Name, ns))
+			case !v4 || !v6:
+				out = append(out, fmt.Sprintf("zone %s: name server %s has addresses of one family only. RFC 10001 4.1 recommends both, so that resolvers with IPv4 or IPv6 alone can use it.", z.Name, ns))
+			}
+		}
+	}
 	for i := range c.Domains {
 		d := &c.Domains[i]
 		if ttl := time.Duration(d.TTL) * time.Second; d.Rampup > 0 && d.Rampup.D() < 3*ttl {
@@ -1027,6 +1096,29 @@ func (c *Config) DNSPorts() ([]uint16, error) {
 		return nil, errors.New("the XDP filter polices at most 4 distinct DNS ports")
 	}
 	return out, nil
+}
+
+// Digest identifies what this configuration answers: zones, domains, records,
+// checks and topology, without what may differ between nodes that answer the
+// same (listen addresses, peers, limits, serials and key files). Nodes with
+// different digests give different answers, which RFC 10001 4.1 and every
+// anycast setup rule out.
+func (c *Config) Digest() string {
+	zones := slices.Clone(c.Zones)
+	for i := range zones {
+		zones[i].Serial = 0
+		if d := zones[i].DNSSEC; d != nil {
+			signed := *d
+			signed.Keys = nil
+			zones[i].DNSSEC = &signed
+		}
+	}
+	raw, err := json.Marshal([]any{zones, c.Domains, c.Records, c.Checks, c.Topology}) // map keys are sorted
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
 }
 
 // ProbeConcurrency is the worst-case number of probes in flight, by

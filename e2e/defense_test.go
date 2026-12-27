@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
 	"net"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -371,6 +373,47 @@ func TestShutdownDrain(t *testing.T) {
 	}
 }
 
+// TestSignalsFromTheFirstAnswer: a server that answers also shuts down in order.
+// SIGHUP and SIGTERM arrive with the first answer, before the start is complete.
+// Neither may end the process the way they do by default.
+func TestSignalsFromTheFirstAnswer(t *testing.T) {
+	for range 5 {
+		addr := fmt.Sprintf("127.0.0.1:%d", freePort(t, "127.0.0.1"))
+		path := filepath.Join(t.TempDir(), "gslb.yaml")
+		cfg := listenSection(addr, fmt.Sprintf("127.0.0.1:%d", freePort(t, "127.0.0.1"))) + zone + "domains: [{name: app.gslb.test, backends: [{addr: 192.0.2.1}]}]\n"
+		if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(gslbdBin, "-config", path)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		c, err := net.Dial("udp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		query, buf := pack(t, q("app.gslb.test", dns.TypeA)), make([]byte, 1500)
+		for deadline := time.Now().Add(15 * time.Second); ; {
+			_, _ = c.Write(query)
+			_ = c.SetReadDeadline(time.Now().Add(time.Millisecond))
+			if _, err := c.Read(buf); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				_ = cmd.Process.Kill()
+				t.Fatal("no answer")
+			}
+		}
+		_ = c.Close()
+		_ = cmd.Process.Signal(syscall.SIGHUP)
+		time.Sleep(100 * time.Millisecond) // the channel holds one signal
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("exit: %v", err)
+		}
+	}
+}
+
 // TestConfigWatchSymlink: Kubernetes updates a mounted ConfigMap by swapping
 // a "..data" symlink, and sends no signal. With lifecycle.watch_interval
 // gslbd notices and reloads; a broken update is rejected once, not retried
@@ -427,4 +470,54 @@ func httpStatus(t *testing.T, url string) int {
 	}
 	_ = resp.Body.Close()
 	return resp.StatusCode
+}
+
+// TestRefusedReply: a query from UDP port 0 has an answer that cannot be sent,
+// because nothing can be sent to that port, and anyone can send one. It must
+// not take the answers of the clients next to it with it. gslbd is stopped
+// while they arrive, and has one worker, so that it finds them in one batch.
+func TestRefusedReply(t *testing.T) {
+	d := startDaemonWith(t, zone+"domains:\n  - {name: app.gslb.test, backends: [{addr: 192.0.2.1}]}\n",
+		func(c *exec.Cmd) { c.Env = append(c.Env, "GOMAXPROCS=1") })
+	raw, err := net.Dial("ip4:udp", "127.0.0.1")
+	if err != nil {
+		t.Skip("raw sockets need root:", err)
+	}
+	defer raw.Close()
+	c, err := net.Dial("udp", d.DNS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.(*net.UDPConn).SetReadBuffer(1 << 20) // the default one holds 199 answers
+	query := pack(t, q("app.gslb.test", dns.TypeA))
+	_, port, _ := net.SplitHostPort(d.DNS)
+	dst, _ := strconv.Atoi(port)
+	fromZero := binary.BigEndian.AppendUint16(make([]byte, 2), uint16(dst))
+	fromZero = append(binary.BigEndian.AppendUint16(fromZero, uint16(8+len(query))), 0, 0) // no checksum
+	fromZero = append(fromZero, query...)
+
+	_ = d.cmd.Process.Signal(syscall.SIGSTOP)
+	const n, zeros = 200, 25
+	for i := range n {
+		if i%(n/zeros) == 0 {
+			if _, err := raw.Write(fromZero); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := c.Write(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = d.cmd.Process.Signal(syscall.SIGCONT)
+	got := 0
+	for buf := make([]byte, 1500); got < n; got++ {
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Read(buf); err != nil {
+			break
+		}
+	}
+	if dropped := d.metric(`gslb_dns_dropped_total{reason="malformed"}`); got != n || dropped != zeros {
+		t.Fatalf("%d of %d queries answered, %v of %d counted as dropped", got, n, dropped, zeros)
+	}
 }

@@ -132,6 +132,29 @@ func TestPrometheusNames(t *testing.T) {
 	}
 }
 
+// What OpenMetrics 1.0 has and the older format does not: the family name of a
+// counter, units, escaped help texts and the end mark.
+func TestOpenMetrics(t *testing.T) {
+	ms := sampleMetrics()
+	ms[0].Help = "a \"quoted\" text"
+	var b bytes.Buffer
+	WriteOpenMetrics(&b, ms)
+	out := b.String()
+	for _, want := range []string{
+		"# TYPE gslb_dns_queries counter\n",
+		"# HELP gslb_dns_queries a \\\"quoted\\\" text\n",
+		`gslb_dns_queries_total{dns_rcode="NOERROR",network_transport="udp"} 1099511627776`,
+		"# TYPE gslb_health_check_duration_seconds summary\n# UNIT gslb_health_check_duration_seconds seconds\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
+	if !strings.HasSuffix(out, "\n# EOF\n") {
+		t.Errorf("no end mark:\n%s", out)
+	}
+}
+
 func TestLogHandler(t *testing.T) {
 	var b bytes.Buffer
 	log := slog.New(NewLogHandler(&b, slog.LevelInfo, []Attr{{"service.name", "gslbd"}}))

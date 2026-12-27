@@ -158,7 +158,7 @@ func TestCheckMathFastInterval(t *testing.T) {
 	if want := iv + to + 2*(fiv+to); f.DetectWorst != want {
 		t.Errorf("fast detect = %v, want %v", f.DetectWorst, want)
 	}
-	if want := to + iv + fiv; f.RecoverWorst != want {
+	if want := to + iv + fiv + 2*to; f.RecoverWorst != want {
 		t.Errorf("fast recover = %v, want %v", f.RecoverWorst, want)
 	}
 	if want := 3 * (iv + to); slow.DetectWorst != want {
@@ -169,6 +169,52 @@ func TestCheckMathFastInterval(t *testing.T) {
 	}
 	if f.FalseDownProb != slow.FalseDownProb {
 		t.Errorf("fast_interval changed the false-down probability: %v vs %v", f.FalseDownProb, slow.FalseDownProb)
+	}
+}
+
+func TestNameServerAdvice(t *testing.T) {
+	c, err := Parse([]byte(`
+zones:
+  - {name: example.com, ns: [ns1.example.com, ns2.example.com, ns3.example.com, ns.example.net]}
+domains:
+  - {name: ns1.example.com, backends: [{addr: 192.0.2.1}, {addr: "2001:db8::1"}]}
+  - {name: ns2.example.com, backends: [{addr: 192.0.2.2}]}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adv := c.Advice()
+	if len(adv) != 2 || !strings.Contains(adv[0], "ns2.example.com has addresses of one family") || !strings.Contains(adv[1], "ns3.example.com lies in a zone served here") {
+		t.Fatalf("advice: %q", adv)
+	}
+}
+
+// Nodes that answer the same have the same digest, whatever else differs.
+func TestDigest(t *testing.T) {
+	digest := func(doc string) string {
+		c, err := Parse([]byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.Digest()
+	}
+	base := minimal + "topology: {eu: {networks: [192.0.2.0/24]}, us: {networks: [198.51.100.0/24]}}\n"
+	want := digest(base)
+	for name, doc := range map[string]string{
+		"listen": base + "listen: {admin: \"127.0.0.1:1\"}\n", "peers": base + "health: {peers: [\"http://192.0.2.9:1\"]}\n",
+	} {
+		if got := digest(doc); got != want {
+			t.Errorf("%s changes the digest", name)
+		}
+	}
+	for name, doc := range map[string]string{
+		"backend": strings.Replace(base, "192.0.2.1}", "192.0.2.7}", 1),
+		"region":  strings.Replace(base, "198.51.100.0/24", "203.0.113.0/24", 1),
+		"record":  base + "records: [{name: x.gslb.example.com, type: TXT, data: [x]}]\n",
+	} {
+		if doc == base || digest(doc) == want {
+			t.Errorf("%s does not change the digest", name)
+		}
 	}
 }
 
@@ -217,8 +263,13 @@ func TestCusumDefaultsAndMath(t *testing.T) {
 
 	// Independent loss: the consecutive detector keeps the closed form.
 	m := p.Math(0.01)
-	if want := p.Interval.D().Seconds() * ((1e6-1)/0.99 + (math.Pow(0.99, -2)-1)/0.01); math.Abs(m.FalseDownMTBF.Seconds()-want) > 1 {
+	if want := (p.Interval.D().Seconds() + 0.01*p.Timeout.D().Seconds()) * ((1e6-1)/0.99 + (math.Pow(0.99, -2)-1)/0.01); math.Abs(m.FalseDownMTBF.Seconds()-want) > 1 {
 		t.Errorf("consecutive T_MR %v, closed form %.0f s", m.FalseDownMTBF, want)
+	}
+	// Bursts of 3 keep a healthy backend down for 4.02 probes, 2.01 of them
+	// lost, and each lost one takes its timeout.
+	if r := p.Bursts(0.01, 3)[1]; math.Abs(r.Lasts.Seconds()-10.04) > 0.01 {
+		t.Errorf("bursts of 3: down for %v, want 10.04s", r.Lasts)
 	}
 	// Bursts: the first row is the independent one, the rest are far worse.
 	rows := p.Bursts(0.01, 3, 10)

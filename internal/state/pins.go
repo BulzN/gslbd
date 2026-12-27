@@ -85,6 +85,9 @@ type Override struct {
 // NoOverride is the state of an address nobody has touched.
 var NoOverride = Override{State: PinAuto, Weight: 100}
 
+// String is the override as "drain/50%": state, then weight.
+func (o Override) String() string { return fmt.Sprintf("%s/%d%%", o.State, o.Weight) }
+
 // FullCapacity is the capacity, in percent, of an address nobody reports on.
 const FullCapacity = 100
 
@@ -118,8 +121,8 @@ func (o Override) valid() error {
 //
 // A Pins with a file writes every change to it and reads it at start, so
 // overrides survive a restart and a SIGUSR2 upgrade. Without a file they
-// live in memory only. Each gslbd instance has its own: an override set on
-// one node is not sent to its peers.
+// live in memory only. Each gslbd instance has its own set, unless the nodes
+// share theirs, see Merge.
 //
 // Pins also holds the capacity reported for an address, see Report.
 type Pins struct {
@@ -127,6 +130,8 @@ type Pins struct {
 	mu     sync.Mutex
 	cells  map[netip.Addr]*atomic.Uint32
 	leases map[netip.Addr]*lease // addresses reported below full capacity
+	at     map[netip.Addr]int64  // when each override was set, see Stamped
+	shared bool                  // the file keeps those times too
 }
 
 // lease is how long a report holds.
@@ -141,9 +146,10 @@ type lease struct {
 //
 // An entry is {"state": "drain", "weight": 100}, or the state alone as a
 // string, which is what gslbd 0.1 wrote and what this one still writes for an
-// entry with weight 100, so a rollback can read the file.
+// entry with weight 100, so a rollback can read the file. Nodes that share
+// their overrides add "at" to every entry, which 0.3 and older refuse to read.
 func OpenPins(file string) (*Pins, error) {
-	p := &Pins{file: file, cells: map[netip.Addr]*atomic.Uint32{}, leases: map[netip.Addr]*lease{}}
+	p := &Pins{file: file, cells: map[netip.Addr]*atomic.Uint32{}, leases: map[netip.Addr]*lease{}, at: map[netip.Addr]int64{}}
 	if file == "" {
 		return p, nil
 	}
@@ -163,7 +169,8 @@ func OpenPins(file string) (*Pins, error) {
 		if err != nil {
 			return nil, fmt.Errorf("pins file %s: %w", file, err)
 		}
-		o := NoOverride
+		// Without a time it is older than anything set since, but it is set.
+		o := Stamped{Override: NoOverride, At: 1}
 		if len(v) > 0 && v[0] == '"' {
 			err = json.Unmarshal(v, &o.State)
 		} else {
@@ -172,12 +179,13 @@ func OpenPins(file string) (*Pins, error) {
 			err = dec.Decode(&o)
 		}
 		if err == nil {
-			err = o.valid()
+			err = o.valid(maxFileAt)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("pins file %s: %s: %w", file, k, err)
 		}
 		p.cell(a.Unmap()).Store(o.cell(FullCapacity))
+		p.at[a.Unmap()] = o.At
 	}
 	return p, nil
 }
@@ -214,26 +222,37 @@ func (p *Pins) Get(a netip.Addr) Override {
 
 // Set changes the pin of a and keeps its weight.
 func (p *Pins) Set(a netip.Addr, pin Pin) error {
-	return p.Update(a, func(o Override) Override { o.State = pin; return o })
+	return p.Update(a, func(o Override) (Override, bool) { o.State = pin; return o, true })
 }
 
-// Update replaces the override of a with f of the current one, and saves the
-// file, as one step: two concurrent updates cannot lose each other's change.
-// If the result is invalid or the file cannot be written, nothing changes and
-// the error is returned, so memory and disk never disagree.
-func (p *Pins) Update(a netip.Addr, f func(Override) Override) error {
+// Update replaces the override of a with f of the current one, unless f says
+// false, and saves the file, as one step: two concurrent updates cannot lose
+// each other's change. If the result is invalid or the file cannot be written,
+// nothing changes and the error is returned, so memory and disk never disagree.
+//
+// Setting what is set already counts when the nodes share: a node that was cut
+// off may hold an older change, and the last word is what was said last.
+func (p *Pins) Update(a netip.Addr, f func(Override) (Override, bool)) error {
 	a = a.Unmap()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	c := p.cell(a)
-	old := c.Load()
-	o := f(overrideOf(old))
+	old, oldAt := c.Load(), p.at[a]
+	o, set := f(overrideOf(old))
+	if !set {
+		return nil
+	}
 	if err := o.valid(); err != nil {
 		return err
 	}
+	if o == overrideOf(old) && !p.shared {
+		return nil
+	}
 	c.Store(o.cell(capacityOf(old)))
+	p.stamp(a, max(time.Now().UnixMicro(), oldAt+1))
 	if err := p.save(); err != nil {
 		c.Store(old)
+		p.stamp(a, oldAt)
 		return err
 	}
 	return nil
@@ -342,6 +361,8 @@ func (p *Pins) save() error {
 	m := map[string]any{}
 	for a, c := range p.cells {
 		switch o := overrideOf(c.Load()); {
+		case p.shared && p.at[a] != 0:
+			m[a.String()] = Stamped{Override: o, At: p.at[a]}
 		case o == NoOverride:
 		case o.Weight == NoOverride.Weight:
 			m[a.String()] = o.State // the 0.1 format, see OpenPins

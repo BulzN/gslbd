@@ -63,6 +63,10 @@ health:
   # Size with Little's law: worst-case probes in flight = sum over targets of
   # timeout/interval. `gslbd -check` prints it and warns when this is lower.
   max_in_flight: 256
+  # Several nodes: a backend is down when most of them say so.
+  # peers: [http://10.0.0.2:9353, http://10.0.0.3:9353]   # admin URLs of the others
+  # share_overrides: true   # an override set on one node holds on all of them. Needs
+  #                         # the same admin token everywhere, of at least 32 characters
 
 telemetry:
   # OTLP/HTTP (JSON) push to an OpenTelemetry Collector. Metrics are also on
@@ -74,6 +78,9 @@ zones:
   - name: gslb.example.com  # delegate this from the parent zone to your gslbd nodes
     ns: [ns1.example.net, ns2.example.net]
     minimum: 30             # negative caching TTL cap
+    # error_reports: er.ops.example.net  # RFC 9567: where resolvers report that the
+    #                       # zone fails for them. gslbd takes the reports itself when
+    #                       # that name lies in another, unsigned zone of this file
 
 checks:
   web:
@@ -115,6 +122,18 @@ topology:
   us: {networks: [10.20.0.0/16], fallback: [eu]}   # , continents: [NA]
 # geoip:
 #   database: /var/lib/GeoIP/GeoLite2-Country.mmdb
+
+# Any other data, written as in a zone file, every name in full. A record that leads
+# to a domain below is left out while that domain has no healthy backend, unless
+# that would leave none.
+records:
+  - name: _https._tcp.gslb.example.com
+    type: SRV
+    ttl: 30
+    data:
+      - "10 50 443 app.gslb.example.com."
+      - "20 50 443 api.gslb.example.com."
+  - {name: gslb.example.com, type: CAA, ttl: 3600, data: ['0 issue "ca.example.net"']}
 
 domains:
   # Geo steering with failover across regions: EU clients get EU backends,

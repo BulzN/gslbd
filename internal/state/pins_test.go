@@ -192,11 +192,11 @@ func TestWeightOverride(t *testing.T) {
 	const n = 20000
 	within(t, "weight 1 of 4", share(n), n, 0.25)
 	// 1 x 900% against 3 x 100%: 9 of 12.
-	if err := pins.Update(bs[0].Addr, func(o Override) Override { o.Weight = 900; return o }); err != nil {
+	if err := pins.Update(bs[0].Addr, func(o Override) (Override, bool) { o.Weight = 900; return o, true }); err != nil {
 		t.Fatal(err)
 	}
 	within(t, "weight 9 of 12", share(n), n, 0.75)
-	if err := pins.Update(bs[0].Addr, func(o Override) Override { o.Weight = 0; return o }); err != nil {
+	if err := pins.Update(bs[0].Addr, func(o Override) (Override, bool) { o.Weight = 0; return o, true }); err != nil {
 		t.Fatal(err)
 	}
 	if got := share(1000); got != 0 {
@@ -205,7 +205,7 @@ func TestWeightOverride(t *testing.T) {
 	if bs[0].Up() {
 		t.Fatal("a backend at weight 0% reports up")
 	}
-	if err := pins.Update(bs[0].Addr, func(o Override) Override { o.Weight = MaxWeightPercent + 1; return o }); err == nil {
+	if err := pins.Update(bs[0].Addr, func(o Override) (Override, bool) { o.Weight = MaxWeightPercent + 1; return o, true }); err == nil {
 		t.Fatal("weight above the maximum accepted")
 	}
 	if got := bs[0].Override(); got.Weight != 0 {
@@ -265,7 +265,7 @@ func TestPinsFileFormat(t *testing.T) {
 	if err := p.Set(a, PinDrain); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Update(b, func(o Override) Override { o.State, o.Weight = PinDown, 50; return o }); err != nil {
+	if err := p.Update(b, func(o Override) (Override, bool) { o.State, o.Weight = PinDown, 50; return o, true }); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(file)

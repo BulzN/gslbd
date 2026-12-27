@@ -50,7 +50,7 @@ func keygen(f keygenFlags, cfg *config.Config) error {
 	if zc == nil {
 		return fmt.Errorf("zone %s is not in the configuration", *f.zone)
 	}
-	keyTTL, maxTTL := time.Duration(zc.TTL)*time.Second, time.Duration(zone(cfg, zc))*time.Second
+	keyTTL, maxTTL := time.Duration(zc.TTL)*time.Second, time.Duration(cfg.MaxTTL(zc))*time.Second
 	if zc.DNSSEC != nil {
 		keyTTL = time.Duration(zc.DNSSEC.DNSKEYTTL) * time.Second
 	}
@@ -93,17 +93,6 @@ func keygen(f keygenFlags, cfg *config.Config) error {
 	return nil
 }
 
-// zone returns the largest TTL of any record in the zone.
-func zone(cfg *config.Config, zc *config.Zone) uint32 {
-	m := max(zc.TTL, zc.Minimum)
-	for _, d := range cfg.Domains {
-		if cfg.ZoneOf(d.Name) == zc.Name {
-			m = max(m, d.TTL)
-		}
-	}
-	return m
-}
-
 // printDNSSEC reports, for -check, each signed zone's keys, their state
 // and next event, the DS records to give the parent, and rollover timings
 // that contradict RFC 7583.
@@ -130,7 +119,7 @@ func printDNSSEC(w io.Writer, cfg *config.Config) error {
 			return err
 		}
 		fmt.Fprintf(w, "dnssec zone %s: signatures valid %v, re-signed with %v left\n", zc.Name, d.SignatureValidity.D(), d.SignatureRefresh.D())
-		keyTTL, maxTTL := time.Duration(d.DNSKEYTTL)*time.Second, time.Duration(zone(cfg, zc))*time.Second
+		keyTTL, maxTTL := time.Duration(d.DNSKEYTTL)*time.Second, time.Duration(cfg.MaxTTL(zc))*time.Second
 		for _, k := range keys {
 			fmt.Fprintf(w, "  key %5d %s %-15s %s\n", k.Tag, k.Role(keys), dns.AlgorithmToString[k.DNSKEY.Algorithm], k.State(now))
 			if k.SEP && k.Published(now) {

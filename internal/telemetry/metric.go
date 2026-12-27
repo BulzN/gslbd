@@ -7,10 +7,10 @@
 //   - Cardinality is fixed by code, not by configuration: no metric has a
 //     domain, backend, client or query-name attribute. Per-entity detail is
 //     in the status API and the logs. A deployment with 10 or 100,000
-//     domains exports the same ~40 series.
+//     domains exports the same ~65 series.
 //   - Export is OTLP/HTTP with the JSON encoding, implemented here without
-//     the OpenTelemetry SDK, and Prometheus text for pull setups. Both
-//     render the same gathered metrics.
+//     the OpenTelemetry SDK, and Prometheus text or OpenMetrics for pull
+//     setups. All render the same gathered metrics.
 package telemetry
 
 import (
@@ -92,37 +92,53 @@ func Series(ms []Metric) int {
 // suffix, _total for counters). Histograms are exposed as count and sum
 // only; the full distribution is in OTLP, so pull setups don't pay for 300
 // bucket series.
-func WritePrometheus(w io.Writer, ms []Metric) {
+func WritePrometheus(w io.Writer, ms []Metric) { writeText(w, ms, false) }
+
+// WriteOpenMetrics renders the same in the OpenMetrics 1.0 format, for
+// scrapers that ask for OpenMetricsType.
+func WriteOpenMetrics(w io.Writer, ms []Metric) {
+	writeText(w, ms, true)
+	_, _ = io.WriteString(w, "# EOF\n") // tells a complete exposition from one cut short
+}
+
+// OpenMetricsType is the content type of WriteOpenMetrics.
+const OpenMetricsType = "application/openmetrics-text; version=1.0.0; charset=utf-8"
+
+// helpEscaper escapes what OpenMetrics does not allow in a help text.
+var helpEscaper = strings.NewReplacer(`\`, `\\`, "\n", `\n`, `"`, `\"`)
+
+func writeText(w io.Writer, ms []Metric, open bool) {
+	kinds := [...]string{Sum: "counter", Gauge: "gauge", ExpHistogram: "summary"}
 	for _, m := range ms {
 		name := promName(m)
-		switch m.Kind {
-		case Sum:
-			fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n", name, m.Help, name)
-			for _, p := range m.Points {
-				fmt.Fprintf(w, "%s%s %d\n", name, promLabels(p.Attrs), p.Value)
-			}
-		case Gauge:
-			fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n", name, m.Help, name)
-			for _, p := range m.Points {
-				fmt.Fprintf(w, "%s%s %d\n", name, promLabels(p.Attrs), p.Value)
-			}
-		case ExpHistogram:
-			fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s summary\n", name, m.Help, name)
-			for _, p := range m.Points {
-				l := promLabels(p.Attrs)
+		family, help := name, m.Help
+		if open {
+			// The family of a counter is named without the suffix of its
+			// samples, and a unit is declared, not only part of the name.
+			family, help = strings.TrimSuffix(name, "_total"), helpEscaper.Replace(m.Help)
+		}
+		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", family, help, family, kinds[m.Kind])
+		if unit := promUnits[m.Unit]; open && unit != "" {
+			fmt.Fprintf(w, "# UNIT %s %s\n", family, unit)
+		}
+		for _, p := range m.Points {
+			l := promLabels(p.Attrs)
+			if m.Kind == ExpHistogram {
 				fmt.Fprintf(w, "%s_count%s %d\n%s_sum%s %g\n", name, l, p.Hist.Count, name, l, p.Hist.Sum)
+			} else {
+				fmt.Fprintf(w, "%s%s %d\n", name, l, p.Value)
 			}
 		}
 	}
 }
 
+// promUnits are the UCUM units that Prometheus names carry.
+var promUnits = map[string]string{"s": "seconds", "By": "bytes"}
+
 func promName(m Metric) string {
 	name := strings.ReplaceAll(m.Name, ".", "_")
-	switch m.Unit {
-	case "s":
-		name += "_seconds"
-	case "By":
-		name += "_bytes"
+	if unit := promUnits[m.Unit]; unit != "" {
+		name += "_" + unit
 	}
 	if m.Kind == Sum {
 		name += "_total"

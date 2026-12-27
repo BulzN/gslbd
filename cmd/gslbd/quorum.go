@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BulzN/gslbd/internal/config"
 	"github.com/BulzN/gslbd/internal/health"
 	"github.com/BulzN/gslbd/internal/state"
 )
@@ -33,19 +34,20 @@ func (d *daemon) quorumLoop(stop <-chan struct{}) {
 	}
 }
 
-func (d *daemon) peerURLs() []string {
+// running is the active generation, empty before the first one is applied.
+func (d *daemon) running() generation {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, g := range d.gens {
 		if g.id == d.active {
-			return append([]string(nil), g.cfg.Health.Peers...)
+			return g
 		}
 	}
-	return nil
+	return generation{cfg: &config.Config{}}
 }
 
 func (d *daemon) vote(client *http.Client) {
-	peers := d.peerURLs()
+	peers := d.running().cfg.Health.Peers
 	if len(peers) == 0 {
 		return
 	}

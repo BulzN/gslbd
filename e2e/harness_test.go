@@ -460,6 +460,6 @@ const fastCheck = "checks: {web: {type: http, path: /health, interval: 100ms, ti
 const zone = "zones: [{name: gslb.test, ns: [ns1.example.net, ns2.example.net], minimum: 60}]\n"
 
 // e2eAdminToken is the shared admin token every test daemon is started with.
-const e2eAdminToken = "e2e-admin-token"
+const e2eAdminToken = "e2e-admin-token-0123456789abcdef-not-secret"
 
 func jsonDecode(r io.Reader, v any) error { return json.NewDecoder(r).Decode(v) }

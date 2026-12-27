@@ -583,8 +583,17 @@ func TestAffinity(t *testing.T) {
 }
 
 func FuzzHandle(f *testing.F) {
-	fx := newFixture(f, testConfig)
+	fx := newFixture(f, strings.Replace(testConfig, "    ns: [ns1.example.net, ns2.example.net]\n", `    ns: [ns1.example.net, ns2.example.net]
+    error_reports: er.example.net
+  - {name: example.net, ns: [ns1.example.net]}
+records:
+  - {name: _s._tcp.gslb.example.com, type: SRV, data: ["1 1 80 app.gslb.example.com.", "2 1 80 failover.gslb.example.com."]}
+  - {name: big.gslb.example.com, type: TXT, data: ["`+strings.Repeat("x", 1900)+`"]}
+`, 1))
 	for _, q := range []*dns.Msg{
+		newQuery("_s._tcp.gslb.example.com.", dns.TypeSRV),
+		newQuery("big.gslb.example.com.", dns.TypeTXT),
+		newQuery("_er.1.app.gslb.example.com.7._er.er.example.net.", dns.TypeTXT),
 		newQuery("app.gslb.example.com.", dns.TypeA),
 		newQuery("nope.gslb.example.com.", dns.TypeAAAA),
 		newQuery("gslb.example.com.", dns.TypeSOA),

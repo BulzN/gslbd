@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"math/bits"
 	"net/netip"
 	"slices"
 	"sync"
@@ -30,6 +31,7 @@ type Params struct {
 type Name struct {
 	Wire  []byte
 	Types []uint16
+	Sets  int // how many different address sets its answers have, one for each backend
 }
 
 // RRset is pre-encoded record data with its signatures (RRSIG RDATA).
@@ -57,9 +59,10 @@ type Signed struct {
 	SOA, NS, DNSKEY, CDS, CDNSKEY, CSYNC RRset
 	Extra                                map[string]map[uint16]*RRset // RFC 9615 signal records, by owner wire name
 
-	chain []NSEC         // canonical order
-	index map[string]int // owner wire -> position
-	table *sigTable      // address answers signed under this key set
+	chain []NSEC                   // canonical order
+	index map[string]int           // owner wire -> position
+	table atomic.Pointer[sigTable] // address answers signed under this key set
+	many  atomic.Pointer[sigTable] // those of which clients pick one of very many
 }
 
 // Zone signs one zone. It is built with a snapshot and kept current by
@@ -77,7 +80,7 @@ type Zone struct {
 	extra  []Extra
 
 	cur  atomic.Pointer[Signed]
-	mu   sync.Mutex // serialises signing
+	mu   sync.Mutex // serialises signing of the zone, not of address answers
 	seed maphash.Seed
 	deps []*Zone // zones publishing this zone's CDS/CDNSKEY (RFC 9615)
 }
@@ -117,8 +120,9 @@ type Extra struct {
 	From  *Zone // the zone whose CDS/CDNSKEY is copied
 }
 
-// NewZone builds and signs a zone. names lists every owner name in the zone
-// (apex, domains, empty non-terminals) with its types; the DNSSEC types
+// NewZone builds and signs a zone. names lists the owner names in the zone
+// (domains, records, empty non-terminals) with their types, one that is listed
+// twice has the types of both; the DNSSEC types
 // (RRSIG, NSEC, DNSKEY, CDS, CDNSKEY) are added here.
 func NewZone(apex string, ttl, negTTL uint32, soa []byte, ns [][]byte, names []Name, keys []*Key, p Params, now time.Time) (*Zone, error) {
 	z := &Zone{Apex: apex, apexW: wire(apex), params: p, keys: keys, ttl: ttl, negTTL: negTTL, soa: soa, ns: ns, names: names, seed: maphash.MakeSeed()}
@@ -156,7 +160,13 @@ func (z *Zone) Refresh(now time.Time) error {
 func (z *Zone) NextRefresh() time.Time { return z.cur.Load().Refresh }
 
 func (z *Zone) sign(now time.Time) (*Signed, error) {
-	s := &Signed{At: now, Refresh: now.Add(z.params.Validity - z.params.Refresh), index: map[string]int{}, table: newSigTable(4096)}
+	s := &Signed{At: now, Refresh: now.Add(z.params.Validity - z.params.Refresh), index: map[string]int{}}
+	sets := 0
+	for i := range z.names {
+		sets += z.names[i].Sets
+	}
+	s.table.Store(newSigTable(max(4096, sets)))
+	s.many.Store(newSigTable(4096))
 	for _, k := range z.keys {
 		if k.Published(now) {
 			s.Keys = append(s.Keys, k)
@@ -417,6 +427,22 @@ func (z *Zone) rrset(keys []*Key, owner []byte, typ uint16, ttl uint32, rdatas [
 // or allocate.
 func (z *Zone) AddrSigs(owner []byte, ttl uint32, addrs []netip.Addr, now time.Time) ([][]byte, error) {
 	s := z.cur.Load()
+	return z.addrSigs(s, &s.table, owner, ttl, addrs, now, true)
+}
+
+// ErrNotSigned is returned by ClientSigs when it was not to sign.
+var ErrNotSigned = errors.New("not signed yet")
+
+// ClientSigs is AddrSigs for an address set that the client's network picks out
+// of very many. They have a table of their own, so that whoever asks for many
+// does not push out the signatures everybody uses. A set without a signature is
+// only signed when sign is true, so the caller can do that when it has time.
+func (z *Zone) ClientSigs(owner []byte, ttl uint32, addrs []netip.Addr, now time.Time, sign bool) ([][]byte, error) {
+	s := z.cur.Load()
+	return z.addrSigs(s, &s.many, owner, ttl, addrs, now, sign)
+}
+
+func (z *Zone) addrSigs(s *Signed, table *atomic.Pointer[sigTable], owner []byte, ttl uint32, addrs []netip.Addr, now time.Time, sign bool) ([][]byte, error) {
 	var sorted [16]netip.Addr
 	n := copy(sorted[:], addrs)
 	set := sorted[:n]
@@ -444,18 +470,61 @@ func (z *Zone) AddrSigs(owner []byte, ttl uint32, addrs []netip.Addr, now time.T
 	}
 	key := h.Sum64()
 	unix := now.Unix()
-	if e := s.table.get(key, owner, ttl, set); e != nil && unix < e.refresh {
+	if e := table.Load().get(key, owner, ttl, set); e != nil && unix < e.refresh {
 		return e.sigs, nil
 	}
-	return z.signAddrs(s, key, owner, ttl, set, now)
+	if !sign {
+		return nil, ErrNotSigned
+	}
+	return z.signAddrs(s, table, key, owner, ttl, set, now)
 }
 
-func (z *Zone) signAddrs(s *Signed, key uint64, owner []byte, ttl uint32, set []netip.Addr, now time.Time) ([][]byte, error) {
-	z.mu.Lock()
-	defer z.mu.Unlock()
-	if e := s.table.get(key, owner, ttl, set); e != nil && now.Unix() < e.refresh {
+// Set is an RRset of ordinary data, of which an answer may carry a part: the
+// records that lead somewhere healthy.
+type Set struct {
+	Owner []byte // lower-case wire name
+	Type  uint16
+	TTL   uint32
+	RRs   [][]byte // RDATA, at most 64
+	last  atomic.Pointer[setSigs]
+}
+
+// setSigs are the signatures over one part of a Set.
+type setSigs struct {
+	at   time.Time // Signed.At of the keys that made them
+	part uint64
+	sigs [][]byte
+}
+
+// SetSigs returns the RRSIG RDATAs for the records of set selected by part,
+// record i by bit i. What is healthy is the same for every client, so all
+// queries ask for the same part and keeping the last one is enough: a new
+// signature is made when health changes, when the zone is signed again, and
+// for the first query.
+func (z *Zone) SetSigs(set *Set, part uint64, now time.Time) ([][]byte, error) {
+	s := z.cur.Load()
+	if e := set.last.Load(); e != nil && e.part == part && e.at.Equal(s.At) {
 		return e.sigs, nil
 	}
+	rrs := make([][]byte, 0, len(set.RRs))
+	for i, rd := range set.RRs {
+		if part>>i&1 == 1 {
+			rrs = append(rrs, rd)
+		}
+	}
+	rs, err := z.rrset(s.zsk, set.Owner, set.Type, set.TTL, rrs, now)
+	if err != nil {
+		return nil, err
+	}
+	set.last.Store(&setSigs{at: s.At, part: part, sigs: rs.Sigs})
+	return rs.Sigs, nil
+}
+
+// signAddrs takes no lock. With affinity and several answers the client's
+// network picks the set, so the sets are as many as the ways to choose the
+// answers, and a lock here would hold every reader to one core's signing
+// rate. Two cores that miss the same set both sign it, once.
+func (z *Zone) signAddrs(s *Signed, table *atomic.Pointer[sigTable], key uint64, owner []byte, ttl uint32, set []netip.Addr, now time.Time) ([][]byte, error) {
 	typ := dns.TypeA
 	if set[0].Is6() {
 		typ = dns.TypeAAAA
@@ -468,12 +537,11 @@ func (z *Zone) signAddrs(s *Signed, key uint64, owner []byte, ttl uint32, set []
 	if err != nil {
 		return nil, err
 	}
+	// The table ends with the key set, when the zone is signed again. If that
+	// fails, these signatures stay in use for as long as they may.
 	refresh := now.Add(z.params.Validity - z.params.Refresh)
-	if refresh.After(s.Refresh) {
-		refresh = s.Refresh // never outlive the key set
-	}
 	// owner is the caller's query buffer, reused for the next query: keep a copy.
-	s.table.put(&sigEntry{hash: key, owner: slices.Clone(owner), ttl: ttl, addrs: slices.Clone(set), sigs: rs.Sigs, refresh: refresh.Unix()})
+	cache(table, &sigEntry{hash: key, owner: slices.Clone(owner), ttl: ttl, addrs: slices.Clone(set), sigs: rs.Sigs, refresh: refresh.Unix()})
 	return rs.Sigs, nil
 }
 
@@ -494,9 +562,25 @@ type sigEntry struct {
 	next    *sigEntry
 }
 
-const maxSigEntries = 1 << 20
+// sigsPerSlot bounds the table, and with it the walk of a lookup.
+const sigsPerSlot = 4
 
-func newSigTable(size int) *sigTable { return &sigTable{slots: make([]atomic.Pointer[sigEntry], size)} }
+// newSigTable makes a table of at least size slots, a power of two.
+func newSigTable(size int) *sigTable {
+	return &sigTable{slots: make([]atomic.Pointer[sigEntry], 1<<bits.Len(uint(size-1)))} //nolint:gosec // size > 0
+}
+
+// cache keeps e. A full table is replaced by an empty one, so the sets in use
+// come back at one signature each, and sets nobody asks for again do not stay.
+func cache(table *atomic.Pointer[sigTable], e *sigEntry) {
+	t := table.Load()
+	if t.n.Add(1) > int64(sigsPerSlot*len(t.slots)) {
+		table.CompareAndSwap(t, newSigTable(len(t.slots)))
+		t = table.Load()
+		t.n.Add(1)
+	}
+	t.put(e)
+}
 
 func (t *sigTable) get(hash uint64, owner []byte, ttl uint32, addrs []netip.Addr) *sigEntry {
 	for e := t.slots[hash&uint64(len(t.slots)-1)].Load(); e != nil; e = e.next {
@@ -508,9 +592,6 @@ func (t *sigTable) get(hash uint64, owner []byte, ttl uint32, addrs []netip.Addr
 }
 
 func (t *sigTable) put(e *sigEntry) {
-	if t.n.Add(1) > maxSigEntries {
-		return // bounded: past this, sets are signed but not cached
-	}
 	slot := &t.slots[e.hash&uint64(len(t.slots)-1)]
 	for {
 		e.next = slot.Load()

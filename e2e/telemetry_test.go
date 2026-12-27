@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -110,14 +111,14 @@ func TestTelemetry(t *testing.T) {
 	for _, name := range []string{
 		"gslb.dns.queries", "gslb.dns.dropped", "gslb.dns.truncated", "gslb.dns.no_backend",
 		"gslb.health.checks", "gslb.health.check.duration", "gslb.health.targets",
-		"gslb.backends", "gslb.domains", "gslb.config.generation", "gslb.config.reloads",
+		"gslb.backends", "gslb.domains", "gslb.config.generation", "gslb.config.reloads", "gslb.config.info",
 		"go.memory.used", "go.goroutine.count", "go.memory.allocations",
 	} {
 		if ms[name] == nil {
 			t.Errorf("metric %s missing", name)
 		}
 	}
-	if series > 60 {
+	if series > 80 {
 		t.Fatalf("%d series with 301 domains: cardinality must not grow with configuration", series)
 	}
 	if got := sumOf(ms["gslb.dns.queries"]); got < int64(sent) {
@@ -203,6 +204,49 @@ func TestLiveness(t *testing.T) {
 	d.stop(5 * time.Second)
 }
 
+// TestOpenMetrics: a scraper that asks for OpenMetrics gets it, others get the
+// Prometheus text format, with the same samples.
+func TestOpenMetrics(t *testing.T) {
+	d := startDaemon(t, zone+"domains: [{name: a.gslb.test, backends: [{addr: 192.0.2.1}]}]\n")
+	get := func(accept string) (ctype, body string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, "http://"+d.Admin+"/metrics", nil)
+		req.Header.Set("Accept", accept)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.Header.Get("Content-Type"), string(raw)
+	}
+	names := func(body string) (out []string) {
+		for line := range strings.SplitSeq(body, "\n") {
+			if line != "" && line[0] != '#' {
+				out = append(out, line[:strings.LastIndexByte(line, ' ')])
+			}
+		}
+		return out
+	}
+	// What Prometheus 3 sends.
+	ctype, open := get("application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.6,application/openmetrics-text;version=0.0.1;q=0.5,text/plain;version=0.0.4;q=0.3,*/*;q=0.2")
+	if !strings.HasPrefix(ctype, "application/openmetrics-text; version=1.0.0") || !strings.HasSuffix(open, "\n# EOF\n") {
+		t.Fatalf("%s:\n%s", ctype, open)
+	}
+	ctype, classic := get("*/*")
+	if !strings.HasPrefix(ctype, "text/plain; version=0.0.4") || strings.Contains(classic, "# EOF") {
+		t.Fatalf("%s:\n%s", ctype, classic)
+	}
+	if a, b := names(open), names(classic); len(a) < 40 || !slices.Equal(a, b) {
+		t.Fatalf("the formats carry different samples:\n%v\n%v", a, b)
+	}
+	if out := os.Getenv("GSLBD_OPENMETRICS_OUT"); out != "" { // for a check with another parser
+		if err := os.WriteFile(out, []byte(open), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestCheckMath: gslbd -check states what a health check means in time and
 // in false alarms.
 func TestCheckMath(t *testing.T) {
@@ -214,13 +258,14 @@ func TestCheckMath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
-	// T_D = 3 x (1.1 s + 0.5 s); recovery 0.5 s + 2 x 1.1 s; 0.01^3 per probe;
-	// T_MR = 1 s x [(0.01^-3 - 1)/0.99 + (0.99^-2 - 1)/0.01] = 1010100 s.
+	// T_D = 3 x (1.1 s + 0.5 s); recovery 0.5 s + 2 x (1.1 s + 0.5 s); 0.01^3
+	// per probe; (0.01^-3 - 1)/0.99 + (0.99^-2 - 1)/0.01 = 1010103 probes
+	// between false downs, of 1 s and, for the 1% that are lost, 0.5 s more.
 	// Clients: 4.8 s + ttl 20 s = 24.8 s until a dead backend is out of every
-	// cache, and 2.7 s + rampup 30 s + ttl 20 s = 52.7 s until a recovered one
+	// cache, and 3.7 s + rampup 30 s + ttl 20 s = 53.7 s until a recovered one
 	// has its full share. The ramp is under three TTLs, so it is a warning.
-	for _, want := range []string{"check web:", "down within 4.8s", "up within 2.7s", "p=1e-06 per probe", "once every 280h35m",
-		"a dead backend for up to 24.8s", "full share after up to 52.7s",
+	for _, want := range []string{"check web:", "down within 4.8s", "up within 3.7s", "p=1e-06 per probe", "once every 281h59m",
+		"a dead backend for up to 24.8s", "full share after up to 53.7s",
 		"in bursts, a pause or a route flap that outlasts one probe", "(consecutive detector): a backend that is neither healthy nor dead", "is served 9", "WARNING: domain a.gslb.test: rampup 30s is under three TTLs (20s)", "configuration ok"} {
 		if !strings.Contains(string(out), want) {
 			t.Fatalf("missing %q in:\n%s", want, out)
