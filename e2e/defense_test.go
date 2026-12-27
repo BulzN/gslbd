@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
@@ -385,6 +386,8 @@ func TestSignalsFromTheFirstAnswer(t *testing.T) {
 			t.Fatal(err)
 		}
 		cmd := exec.Command(gslbdBin, "-config", path)
+		var logs bytes.Buffer
+		cmd.Stderr = &logs
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -400,8 +403,8 @@ func TestSignalsFromTheFirstAnswer(t *testing.T) {
 				break
 			}
 			if time.Now().After(deadline) {
-				_ = cmd.Process.Kill()
-				t.Fatal("no answer")
+				_ = cmd.Process.Signal(syscall.SIGQUIT) // prints all stacks, if it still runs
+				t.Fatalf("no answer, then %v:\n%s", cmd.Wait(), logs.String())
 			}
 		}
 		_ = c.Close()
