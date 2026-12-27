@@ -113,6 +113,9 @@ func TestAttachRetriesWithoutFrags(t *testing.T) {
 	if err == nil {
 		t.Skip("loopback accepted a native attach")
 	}
+	if errors.Is(err, ErrNoProgram) { // make chaos builds it first
+		t.Skip(err)
+	}
 	if errors.Is(err, os.ErrPermission) {
 		t.Skipf("no CAP_BPF/CAP_NET_ADMIN: %v", err)
 	}
