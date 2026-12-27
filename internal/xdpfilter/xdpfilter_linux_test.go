@@ -2,6 +2,7 @@ package xdpfilter
 
 import (
 	"errors"
+	"net/netip"
 	"os"
 	"runtime"
 	"strings"
@@ -183,5 +184,72 @@ func TestAttachmentPassesOn(t *testing.T) {
 	}
 	_ = again.Close()
 	place(other)
+
+	// What stays the same until a restart, whatever a reload says.
+	c := cfg
+	c.Mode, c.Ports, c.QueriesPerSecond = "native", []uint16{54}, 20
+	if err := other.Update(c); err != nil {
+		t.Fatal(err)
+	}
+	if c := other.Config(); c.Mode != "auto" || c.Ports[0] != 53 || c.QueriesPerSecond != 20 {
+		t.Errorf("after an update the filter runs with %+v", c)
+	}
+	// A failure leaves no file open that would keep the program attached.
+	a, err := other.Attachment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Attach(Config{Interface: "none", Old: a}); err == nil || a.File.Close() == nil {
+		t.Errorf("an attachment is still open after %v", err)
+	}
 	_ = other.Close()
+}
+
+// TestBypassTakes checks which packets go to an AF_XDP socket. What the kernel
+// would treat differently has to go to the kernel.
+func TestBypassTakes(t *testing.T) {
+	fd, err := unix.Socket(unix.AF_XDP, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer unix.Close(fd) //nolint:errcheck // a test
+	if err := unix.SetsockoptInt(fd, unix.SOL_XDP, unix.XDP_RX_RING, 64); err != nil {
+		t.Fatal(err)
+	}
+	mac := [6]byte{2, 0, 0, 0, 0, 1}
+	f := load(t, Config{Interface: "lo", QueriesPerSecond: 1e9, Bypass: true, MAC: mac, Listen: []netip.AddrPort{
+		netip.MustParseAddrPort("192.0.2.53:53"), netip.MustParseAddrPort("[2001:db8::53]:53"), netip.MustParseAddrPort("127.0.0.1:53"),
+	}, Ports: []uint16{53, 5353}})
+	to := func(mac [6]byte) func([]byte) { return func(b []byte) { copy(b, mac[:]) } }
+	const redirect = 4
+	if v, err := f.Run(packet("192.0.2.7", 53, query, to(mac))); err != nil || v != XDPPass {
+		t.Fatalf("without a socket: verdict %d, %v", v, err)
+	}
+	if err := f.SetSocket(0, fd); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		pkt  []byte
+		want uint32
+	}{
+		{"IPv4", packet("192.0.2.7", 53, query, to(mac)), redirect},
+		{"IPv6", packet("2001:db8::7", 53, query, to(mac)), redirect},
+		{"another MAC address, on a promiscuous interface", packet("192.0.2.7", 53, query, to([6]byte{2, 0, 0, 0, 0, 2})), XDPPass},
+		{"broadcast", packet("192.0.2.7", 53, query, to([6]byte{255, 255, 255, 255, 255, 255})), XDPPass},
+		{"another address", packet("192.0.2.7", 53, query, to(mac), func(b []byte) { b[14+19]++ }), XDPPass},
+		{"loopback address", packet("192.0.2.7", 53, query, to(mac), func(b []byte) { copy(b[14+16:], []byte{127, 0, 0, 1}) }), XDPPass},
+		{"a port without this address", packet("192.0.2.7", 5353, query, to(mac)), XDPPass},
+		{"VLAN", vlan(packet("192.0.2.7", 53, query, to(mac)), 0x8100), XDPPass},
+		{"IP length beyond the frame", packet("192.0.2.7", 53, query, to(mac), func(b []byte) { b[14+2] = 1 }), XDPPass},
+		{"UDP length beyond the IP packet", packet("192.0.2.7", 53, query, to(mac), func(b []byte) { b[14+20+5]++ }), XDPPass},
+	} {
+		if v, err := f.Run(tc.pkt); err != nil || v != tc.want {
+			t.Errorf("%s: verdict %d, want %d (%v)", tc.name, v, tc.want, err)
+		}
+	}
+	f.NoSockets()
+	if v, err := f.Run(packet("192.0.2.7", 53, query, to(mac))); err != nil || v != XDPPass {
+		t.Errorf("after NoSockets: verdict %d, %v", v, err)
+	}
 }

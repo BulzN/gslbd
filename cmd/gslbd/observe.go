@@ -154,30 +154,41 @@ func xdpConfig(cfg *config.Config, sec *cookieSecrets) xdpfilter.Config {
 }
 
 // attachXDP starts the filter and, if wanted, the way around the kernel's
-// network stack for the queries that pass it. old is what an earlier filter
-// has left attached, or nil.
-func (d *daemon) attachXDP(cfg *config.Config, dns *dnsserver.Server, old *xdpfilter.Attachment) error {
-	c := xdpConfig(cfg, &d.secrets)
-	c.Old = old
+// network stack for the queries that pass it. When only the second fails, the
+// filter stays.
+func (d *daemon) attachXDP(c xdpfilter.Config, dns *dnsserver.Server) error {
 	f, err := xdpfilter.Attach(c)
 	if err != nil {
 		return err
 	}
-	d.log.Info("xdp pre-filter attached", "interface", cfg.XDP.Interface, "mode", cfg.XDP.Mode,
-		"queries_per_second_per_network", cfg.XDP.QueriesPerSecond,
-		"unverified_queries_per_second_per_cpu", cfg.XDP.UnverifiedPerCPU, "fragment_aware", f.Frags())
-	if cfg.XDP.Bypass {
-		ifindex, queues := f.Queues()
-		zeroCopy, err := dns.StartBypass(ifindex, queues, f.SetSocket)
+	d.xdp.Store(f)
+	d.log.Info("xdp pre-filter attached", "interface", c.Interface, "mode", c.Mode,
+		"queries_per_second_per_network", c.QueriesPerSecond,
+		"unverified_queries_per_second_per_cpu", c.UnverifiedPerCPU, "fragment_aware", f.Frags())
+	if c.Bypass {
+		zeroCopy := false
+		ifindex, queues, err := f.Queues()
+		if err == nil {
+			zeroCopy, err = dns.StartBypass(ifindex, queues, c.Mode == "generic", f.SetSocket)
+		}
 		if err != nil {
-			_ = f.Close()
+			f.NoSockets()
 			dns.StopBypass()
 			return fmt.Errorf("bypass: %w", err)
 		}
-		d.log.Info("xdp bypass on: the firewall and tcpdump of this host do not see the queries it takes", "interface", cfg.XDP.Interface, "queues", queues, "zero_copy", zeroCopy)
+		d.log.Info("xdp bypass on: the firewall and tcpdump of this host do not see the queries it takes", "interface", c.Interface, "queues", queues, "zero_copy", zeroCopy)
 	}
-	d.xdp.Store(f)
 	return nil
+}
+
+// detachXDP stops both. The process before this one may have the program too,
+// and then it stays attached, so it has to forget the sockets first.
+func (d *daemon) detachXDP(dns *dnsserver.Server) {
+	if f := d.xdp.Swap(nil); f != nil {
+		f.NoSockets()
+		dns.StopBypass()
+		_ = f.Close()
+	}
 }
 
 // cookieSecret decodes dns.cookie_secret (32 hex digits) or draws a random

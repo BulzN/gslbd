@@ -30,8 +30,9 @@ var broadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
 
 // StartBypass opens an AF_XDP socket for each receive queue of an interface and
 // gives it to a reader. set tells the XDP program about it, which sends it
-// queries from then on. After an error, detach the program and call StopBypass.
-func (s *Server) StartBypass(ifindex, queues int, set func(queue, fd int) error) (zeroCopy bool, err error) {
+// queries from then on. After an error, take the sockets from the program and
+// call StopBypass. copyOnly: see openXSK.
+func (s *Server) StartBypass(ifindex, queues int, copyOnly bool, set func(queue, fd int) error) (zeroCopy bool, err error) {
 	// The limit for memory shared with the kernel is 8 MB by default, half of what a queue needs.
 	_ = unix.Setrlimit(unix.RLIMIT_MEMLOCK, &unix.Rlimit{Cur: unix.RLIM_INFINITY, Max: unix.RLIM_INFINITY})
 	socks := make([]*xsk, 0, queues)
@@ -41,7 +42,7 @@ func (s *Server) StartBypass(ifindex, queues int, set func(queue, fd int) error)
 		}
 	}
 	for q := range queues { // without the lock, because this can take seconds
-		x, err := openXSK(ifindex, q)
+		x, err := openXSK(ifindex, q, copyOnly)
 		if err != nil {
 			abandon()
 			return false, err
@@ -97,12 +98,16 @@ func (s *Server) StopBypass() {
 	if len(s.readers) == 0 {
 		return // Close has done it
 	}
+	var stopping []*bypass // all at once: closing a socket takes milliseconds
 	for _, r := range s.readers[0].all {
 		if b := r.bypass.Load(); b != nil {
 			b.stop.Store(true)
 			r.signal()
-			<-b.gone
+			stopping = append(stopping, b)
 		}
+	}
+	for _, b := range stopping {
+		<-b.gone
 	}
 	s.rings = nil
 }
@@ -132,16 +137,17 @@ func (b *bypass) serve(w *worker) (busy bool) {
 	return busy || b.more
 }
 
-// finish answers all that has arrived, and closes the sockets.
+// finish answers all that has arrived, and closes the sockets once the replies
+// have left.
 func (b *bypass) finish(w *worker) {
 	for b.serve(w) {
 	}
 	for _, x := range b.xs {
 		for range 100 { // up to 100 ms for a network card that is behind
-			if !x.flush() {
+			if !x.sending() {
 				break
 			}
-			_, _ = unix.Poll([]unix.PollFd{{Fd: int32(x.fd), Events: unix.POLLOUT}}, 1) //nolint:gosec // a file descriptor
+			time.Sleep(time.Millisecond)
 		}
 		x.close()
 	}

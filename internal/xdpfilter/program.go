@@ -79,8 +79,8 @@ type settings struct {
 	HasPrev      uint8
 	Bypass       uint8
 	Ports        [4]uint16
+	Mac          [3]uint16
 	Pad          uint16
-	_            [6]byte
 }
 
 type lpm4 struct {

@@ -49,7 +49,9 @@ type ring[T any] struct {
 
 // openXSK binds an AF_XDP socket to one receive queue of an interface. The kernel
 // uses the driver's zero-copy mode if there is one, and else copies each packet.
-func openXSK(ifindex, queue int) (_ *xsk, err error) {
+// copyOnly: the program is not in the driver (generic mode). A driver may offer
+// zero-copy all the same, and then never sends.
+func openXSK(ifindex, queue int, copyOnly bool) (_ *xsk, err error) {
 	x := &xsk{free: make([]uint64, 0, frames), later: make([]unix.XDPDesc, 0, ringSize/4)}
 	if x.fd, err = unix.Socket(unix.AF_XDP, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0); err != nil {
 		return nil, fmt.Errorf("AF_XDP socket (needs CAP_NET_RAW): %w", err)
@@ -93,8 +95,12 @@ func openXSK(ifindex, queue int) (_ *xsk, err error) {
 	// The process before this one may have just left the queue. The kernel frees
 	// it in an RCU callback, which can take 10 s where those are lazy
 	// (CONFIG_RCU_LAZY). Until then the kernel's sockets get the queries.
+	flags := uint16(unix.XDP_USE_NEED_WAKEUP)
+	if copyOnly {
+		flags |= unix.XDP_COPY
+	}
 	for deadline := time.Now().Add(15 * time.Second); ; {
-		err = unix.Bind(x.fd, &unix.SockaddrXDP{Flags: unix.XDP_USE_NEED_WAKEUP, Ifindex: uint32(ifindex), QueueID: uint32(queue)}) //nolint:gosec // small and not negative
+		err = unix.Bind(x.fd, &unix.SockaddrXDP{Flags: flags, Ifindex: uint32(ifindex), QueueID: uint32(queue)}) //nolint:gosec // small and not negative
 		if !errors.Is(err, unix.EBUSY) || time.Now().After(deadline) {
 			break
 		}
@@ -238,6 +244,13 @@ func (x *xsk) flush() (left bool) {
 			return true
 		}
 	}
+}
+
+// sending reports whether the kernel still has replies.
+func (x *xsk) sending() bool {
+	left := x.flush()
+	x.reap()
+	return left || len(x.free)+x.lent < frames
 }
 
 // lost is how many packets the kernel dropped because the reader was too slow.

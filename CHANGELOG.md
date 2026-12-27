@@ -12,6 +12,9 @@ and say who is affected. A release cannot be built without its section here
   before the new process attached its own, and a driver then throws away what is in its queues. On
   a network card of AWS that was all traffic for 53 ms. The new process now replaces the program in place. The
   upgrade *from* 0.4.0 or older still has the gap, because the old process causes it.
+- After an upgrade that failed, the filter ran with the limits from the start of the process and not with those of the
+  last reload.
+- A reload that changed `xdp.mode` said nothing. It now says that this takes a restart.
 
 ### Added
 

@@ -3,9 +3,12 @@
 package e2e
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
@@ -28,14 +31,14 @@ func TestXDPBypass(t *testing.T) {
 	}
 }
 
-// bypassVeth makes a veth pair with that many queues, gx1 being in a namespace of
+// bypassVeth makes a veth pair, gx1 having that many queues and a namespace of
 // its own, and returns a count of the UDP datagrams that went through the network
 // stack there.
-func bypassVeth(t *testing.T, queues int) (ns, ipBin string, received func() int) {
+func bypassVeth(t *testing.T, queues, sendQueues int) (ns, ipBin string, received func() int) {
 	ns, ipBin = newVeth(t)
 	sh(t, "ip", "link", "del", "gx0")
-	n := strconv.Itoa(queues)
-	sh(t, "ip", "link", "add", "gx0", "numrxqueues", n, "numtxqueues", n, "type", "veth", "peer", "name", "gx1", "numrxqueues", n, "numtxqueues", n, "netns", ns)
+	n, m := strconv.Itoa(queues), strconv.Itoa(sendQueues)
+	sh(t, "ip", "link", "add", "gx0", "numrxqueues", m, "numtxqueues", n, "type", "veth", "peer", "name", "gx1", "numrxqueues", n, "numtxqueues", m, "netns", ns)
 	sh(t, "ip", "link", "set", "gx0", "up")
 	sh(t, "ip", "-n", ns, "link", "set", "gx1", "up")
 	sh(t, "ip", "addr", "add", "10.99.0.2/24", "dev", "gx0")
@@ -55,10 +58,89 @@ func bypassVeth(t *testing.T, queues int) (ns, ipBin string, received func() int
 	}
 }
 
+const oneDomain = "zones:\n  - {name: gslb.test, ns: [ns1.gslb.test], hostmaster: h.gslb.test}\n" +
+	"domains:\n  - name: app.gslb.test\n    backends: [{addr: 192.0.2.1}]\n"
+
+// TestXDPBypassSetups covers what the bypass must see at the start, because
+// nothing fails there and queries are lost afterwards.
+func TestXDPBypassSetups(t *testing.T) {
+	requireXDP(t)
+	load := func(t *testing.T, xdp string, rx, tx int) (viaKernel int) {
+		ns, ipBin, received := bypassVeth(t, rx, tx)
+		inNS(ns, ipBin, "[::]:5353", "10.99.0.1:8080")(t, xdp+oneDomain)
+		before, stop := received(), make(chan struct{})
+		ok, failed, first, wait := runLoad("10.99.0.1:5353", 32, stop)
+		time.Sleep(500 * time.Millisecond)
+		close(stop)
+		wait()
+		if failed.Load() > 0 || ok.Load() < 1000 {
+			t.Errorf("%d answers, %d failures, first: %s", ok.Load(), failed.Load(), first())
+		}
+		return received() - before
+	}
+	// A receive queue without a send queue cannot answer, so the kernel gets it.
+	t.Run("fewer send queues", func(t *testing.T) {
+		if n := load(t, bypassXDP, 4, 2); n == 0 {
+			t.Error("nothing went through the kernel's network stack")
+		}
+	})
+	t.Run("generic", func(t *testing.T) {
+		if n := load(t, strings.Replace(bypassXDP, "native", "generic", 1), 1, 1); n != 0 {
+			t.Errorf("%d queries went through the kernel's network stack", n)
+		}
+	})
+	for name, link := range map[string][]string{
+		"a VLAN on top": {"link", "add", "link", "gx1", "name", "gx1.5", "type", "vlan", "id", "5"},
+		"a bond":        {"link", "add", "bond5", "type", "bond"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ns, ipBin, _ := bypassVeth(t, 1, 1)
+			sh(t, append([]string{"ip", "-n", ns}, link...)...)
+			cfg := t.TempDir() + "/gslb.yaml"
+			xdp := bypassXDP
+			if name == "a bond" {
+				xdp = strings.Replace(xdp, "gx1", "bond5", 1)
+			}
+			writeFile(t, cfg, "listen: {dns: [\"127.0.0.1:5353\"], admin: \"127.0.0.1:8080\"}\n"+xdp+oneDomain)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, ipBin, "netns", "exec", ns, gslbdBin, "-config", cfg).CombinedOutput()
+			if err == nil || ctx.Err() != nil || !strings.Contains(string(out), "bypass: ") {
+				t.Errorf("gslbd started, or gave no reason: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+// TestXDPBypassGone makes the bypass impossible while gslbd runs. The filter has
+// to outlive it, or a failed upgrade would open the door to a flood.
+func TestXDPBypassGone(t *testing.T) {
+	requireXDP(t)
+	ns, ipBin, received := bypassVeth(t, 1, 1)
+	d := inNS(ns, ipBin, "[::]:5353", "10.99.0.1:8080")(t, bypassXDP+oneDomain)
+	sh(t, "ip", "-n", ns, "link", "add", "link", "gx1", "name", "gx1.5", "type", "vlan", "id", "5")
+	writeFile(t, d.cfgPath, "not a configuration")
+	_ = syscall.Kill(d.status().PID, syscall.SIGUSR2)
+	eventually(t, 30*time.Second, "the failed upgrade", func() error {
+		if !strings.Contains(d.logs.String(), "re-attach after the failed upgrade") {
+			return errors.New("not logged")
+		}
+		return nil
+	})
+	driverMode(ns)(t)
+	before := received()
+	if _, _, err := (&dns.Client{Timeout: 2 * time.Second}).Exchange(q("app.gslb.test", dns.TypeA), "10.99.0.1:5353"); err != nil || received() != before+1 {
+		t.Errorf("%d queries went through the kernel's network stack: %v", received()-before, err)
+	}
+	if v := d.metric(`gslb_xdp_packets_total{action="pass"}`); v != 1 {
+		t.Errorf("the filter has let %v queries through, want 1", v)
+	}
+}
+
 const bypassXDP = "xdp: {interface: gx1, mode: native, queries_per_second: 1000000000, bypass: true}\n"
 
 func bypassTest(t *testing.T, queues int) {
-	ns, ipBin, received := bypassVeth(t, queues)
+	ns, ipBin, received := bypassVeth(t, queues, queues)
 
 	dir := t.TempDir()
 	plain := dir + "/plain.yaml"
@@ -194,10 +276,9 @@ func bypassTest(t *testing.T, queues int) {
 // TestXDPUpgrade upgrades gslbd with the filter alone.
 func TestXDPUpgrade(t *testing.T) {
 	requireXDP(t)
-	ns, ipBin, _ := bypassVeth(t, 1)
+	ns, ipBin, _ := bypassVeth(t, 1, 1)
 	d := inNS(ns, ipBin, "[::]:5353", "10.99.0.1:8080")(t, "xdp: {interface: gx1, mode: native, queries_per_second: 1000000000}\n"+
-		"zones:\n  - {name: gslb.test, ns: [ns1.gslb.test], hostmaster: h.gslb.test}\n"+
-		"domains:\n  - name: app.gslb.test\n    backends: [{addr: 192.0.2.1}]\n")
+		oneDomain)
 	upgradeXDP(t, d, "10.99.0.1:5353", nil)
 }
 
@@ -233,6 +314,17 @@ func upgradeXDP(t *testing.T, d *daemon, addr string, received func() int) {
 		t.Fatal(err)
 	}
 	old, lost := d.status().PID, int64(0)
+
+	// New limits hold after a failed upgrade too. A new mode needs a restart, and
+	// until then the program is known by the mode it has.
+	writeFile(t, d.cfgPath, strings.NewReplacer("1000000000", "900000000", "mode: native", "mode: generic").Replace(string(good)))
+	_ = syscall.Kill(old, syscall.SIGHUP)
+	eventually(t, 10*time.Second, "the reload", func() error {
+		if logs := d.logs.String(); !strings.Contains(logs, "configuration reloaded") || !strings.Contains(logs, "xdp.mode changed; restart to apply it") {
+			return errors.New("not logged")
+		}
+		return nil
+	})
 	for i, bad := range []string{
 		"not a configuration",
 		strings.Replace(string(good), "interface: gx1", "interface: lo", 1), // takes the program off gx1, and lo has no native mode
@@ -254,6 +346,9 @@ func upgradeXDP(t *testing.T, d *daemon, addr string, received func() int) {
 		lost = failed.Load()
 	}
 	writeFile(t, d.cfgPath, string(good))
+	if logs := d.logs.String(); strings.Count(logs, `"mode":"native","queries_per_second_per_network":9e+08`) != 2 {
+		t.Errorf("a failed upgrade undid the reload:\n%s", logs)
+	}
 	if lost > 2*16 { // detached and attached, with one query of each client under way
 		t.Errorf("%d failures while the program was off, first: %s", lost, first())
 	}
@@ -289,7 +384,7 @@ func upgradeXDP(t *testing.T, d *daemon, addr string, received func() int) {
 // queues are there.
 func TestXDPBypassQueueTaken(t *testing.T) {
 	requireXDP(t)
-	ns, ipBin, received := bypassVeth(t, 4)
+	ns, ipBin, received := bypassVeth(t, 4, 4)
 	takeQueue(t, ns, 3, 2*time.Second)
 	stop := make(chan struct{})
 	type result struct {
@@ -315,8 +410,7 @@ func TestXDPBypassQueueTaken(t *testing.T) {
 	}()
 	start := time.Now()
 	d := inNS(ns, ipBin, "[::]:5353", "10.99.0.1:8080")(t, bypassXDP+
-		"zones:\n  - {name: gslb.test, ns: [ns1.gslb.test], hostmaster: h.gslb.test}\n"+
-		"domains:\n  - name: app.gslb.test\n    backends: [{addr: 192.0.2.1}]\n")
+		oneDomain)
 	took := time.Since(start)
 	time.Sleep(300 * time.Millisecond)
 	before := received()
