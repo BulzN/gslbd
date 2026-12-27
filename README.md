@@ -159,9 +159,17 @@ What is missing is missing on purpose, or it is still on the roadmap.
 - Anycast on Linux: the service prefixes are announced through the host's
   BGP daemon only while gslbd is ready and answering, and withdrawn with the
   process on a crash
-- Linux UDP served with batched `recvmmsg`/`sendmmsg` on the runtime netpoller,
-  with `IPV6_PKTINFO`/`IP_PKTINFO` so wildcard binds reply from the address
-  that was queried
+- Records next to the steered addresses, of any type that is plain data: SRV
+  and NAPTR for service discovery (with them the node selection of 3GPP TS
+  29.303), HTTPS and SVCB, CAA, TXT, TLSA. One that leads to a steered name is
+  left out while that name has no healthy backend, also in a signed zone
+- DNS error reporting (RFC 9567) in both roles. Resolvers are told where to
+  report that a zone fails to resolve or validate, and gslbd takes those reports,
+  counts them and logs the name
+- Linux UDP served with batched `recvmmsg`/`sendmmsg`, one thread and one socket
+  for each CPU, each packet answered on the CPU that received it, and a thread
+  that is behind helped by the others. `IPV6_PKTINFO`/`IP_PKTINFO` let wildcard
+  binds reply from the address that was queried
 - TCP, UDP, HTTP, HTTPS and DNS health checks with rise/fall thresholds, jitter, a global
   in-flight limit, and dedup of shared targets. Errors from the prober's own
   host (EMFILE, ENOBUFS, ...) never count against a backend, and transition
@@ -173,7 +181,8 @@ What is missing is missing on purpose, or it is still on the roadmap.
   They are kept in a file and survive reloads, restarts and upgrades
   (HAProxy's `set server state` and `set weight`, gdnsd's `admin_state`).
   Every change is logged with the address, the value before and after, and
-  the client that made it
+  the client that made it. With `health.share_overrides` a change on one node
+  holds on all of them within about a second, also on one that was away
 - Health from outside the process, `PUT /api/v1/reports/<address>`. A
   controller, or a backend about to stop, reports how much of its capacity a
   backend can serve, 0 to 100%. A report is a lease: a reporter that dies
@@ -200,9 +209,10 @@ What is missing is missing on purpose, or it is still on the roadmap.
   architecture gives the same answer to the same client, checked on six of them
 - Hot reload (SIGHUP) without health resets, and zero-loss upgrades
   (SIGUSR2) that hand the live sockets to the new binary
-- OpenTelemetry, OTLP/HTTP metrics push (dependency-free), ~45 fixed series
+- OpenTelemetry, OTLP/HTTP metrics push (dependency-free), ~65 fixed series
   whatever the configuration size, exponential histograms, logs in the OTel
-  log data model. Prometheus text on the admin port from the same metrics
+  log data model. Prometheus text and OpenMetrics on the admin port from the
+  same metrics
 - A liveness check that goes through the DNS data path, a JSON status API,
   pprof, and GOMEMLIMIT taken from the cgroup
 - Configuration in YAML or **CUE**, validated against one embedded CUE
@@ -232,8 +242,8 @@ What is missing is missing on purpose, or it is still on the roadmap.
   exempt networks update live. Requirements, sizing rules and limits are in
   [docs/xdp.md](docs/xdp.md). Numbers are in [Capacity](#numbers) and come
   from `TestXDPFloodFilter`
-- DNSSEC, pre-signed static RRsets and an NSEC chain, address signatures
-  cached per RRset, BIND key files, KSK/ZSK rollover by key timing. See
+- DNSSEC, pre-signed static RRsets and an NSEC chain, address signatures made
+  with no lock and cached per RRset, BIND key files, KSK/ZSK rollover by key timing. See
   [docs/compliance.md](docs/compliance.md#dnssec)
 - Deterministic simulation of the real checker, answer path, RRL and signer
   (`make dst`). What 256 seeds do and do not cover is under
@@ -245,7 +255,7 @@ What is missing is missing on purpose, or it is still on the roadmap.
 - Health probes that ran far past their timeout because gslbd itself was
   frozen (SIGSTOP, VM pause) never count against the backend
 - Cloud-native, Red Hat hardened static image (FIPS 140-3 module in the
-  binary, non-root, digest-pinned, 48.8 MB measured), Kubernetes manifests
+  binary, non-root, digest-pinned, 50.8 MB measured), Kubernetes manifests
   that pass the enforced "restricted" Pod Security Standard on a real
   cluster, a drain delay after SIGTERM, ConfigMap reloads without a signal,
   and `GSLBD_CONFIG`. See [docs/cloud-native.md](docs/cloud-native.md)
@@ -274,8 +284,9 @@ figures **exclude** wire parse/pack, while the gslbd figures **include** them.
 | | ns/query, 1 core | ns/query, 8 cores | allocs/query | bytes/query |
 |---|---|---|---|---|
 | OpenGSLB `ServeDNS` | 1472 | 882 (slower than 4 cores, 653) | 64 | 1800 |
-| gslbd `handle` | 65 | 12 | 0 | 0 |
-| gslbd with ECS + geo + affinity | 99 | none | 0 | 0 |
+| gslbd `handle` | 90 | 18 | 0 | 0 |
+| gslbd with ECS, mean of an affinity and a geo name | 122 | none | 0 | 0 |
+| gslbd, signed answer / signed NXDOMAIN | 183 / 171 | none | 0 | 0 |
 
 Under load on Linux (Docker on the M4, loopback), the CPU profile is the
 most important number in this file. **85% of gslbd's CPU is in the kernel's
@@ -362,9 +373,11 @@ runs). It includes the atomic loads of the probe's and the quorum's verdict.
 | affinity / weighted HRW (ns) | 35 | 53 | 175 | 648 | 994 |
 
 All are linear. Up to about 16 backends, selection costs at most 22% of the
-per-packet kernel cost. At 100 backends, affinity and several answers cost
-more than the kernel. That is where a precomputed O(1) table pays off
-(roadmap).
+per-packet kernel cost of loopback. On a physical NIC a query costs 6,400 ns
+of a thread, not 800, so even affinity over 100 backends is a small part of it.
+A precomputed O(1) table would raise the throughput of such a domain by about
+1.2x (1.3x if the server's core is half as fast as this one), and that of the
+usual pool of a few backends by nothing that can be measured.
 
 ### What one forged query reflects
 
@@ -423,6 +436,13 @@ It runs on Linux only. On macOS, `make e2e` runs it in Docker.
 | DNS semantics over UDP and TCP, truncation and TCP fallback, metric accuracy | `TestDNSProtocol` |
 | Garbage, runts and responses dropped. TCP pipelining. Idle and oversized TCP closed | `TestHostileInput` |
 | Health checks drive failover and recovery within a detection-time bound. SERVFAIL. Status API errors | `TestHealthFailover` |
+| A packet gateway is found the way a 3GPP node does (NAPTR, SRV, address) in a signed zone. A dead site's records disappear, all come back when everything is dead, and delv and Unbound validate every version. HTTPS, CAA and an HTTPS alias at the apex | `TestRecords` |
+| The parser mistakes of RFC 9267, 13 messages, each refused | `TestAnomalousMessages` |
+| Error reporting: every answer of the zone names the agent, a report over TCP or with a valid cookie is counted and logged, one that may be forged is sent to TCP, and none gets NXDOMAIN | `TestErrorReports` |
+| Three nodes in a chain share overrides: one set on the first reaches the last, a node that restarts has it before its first answer, taking it back on another node holds, and a peer without the token changes nothing. A node a second away from its peer still has it in time. 200 random histories on five nodes end alike, and nothing a peer sends makes a file that does not load | `TestSharedOverrides`, `TestShareConverges`, `TestShareFileAlwaysLoads` |
+| A query from UDP port 0, which nothing can be sent to, costs its own answer and none of the others in the batch. Up to v0.3.0 it cost all that came after it | `TestRefusedReply`, `TestSendAfterRefusal` |
+| Every packet reaches the socket of the CPU it arrived on, and when all of them arrive on one CPU the other threads answer half | `TestSteering` in `internal/dnsserver`, `TestSteeringAndHelp` |
+| OpenMetrics for a scraper that asks for it, the older format for others, with the same samples | `TestOpenMetrics` |
 | With affinity, the status API shows the answer share against the weight share, equal for many equal networks and far apart when one network dominates | `TestAffinityShare` |
 | `gslbd -check` states what clients see, detection plus TTL and recovery plus rampup plus TTL, and warns when rampup is under three TTLs | `TestCheckMath` |
 | The chains of the detectors against the decision code, the checker under simulation, and real packet loss, consecutive and cusum serve a 25% loss backend as predicted, and false downs in bursts match the exact count | `TestDetectorsMatchTheirChains`, `TestFailureDetectorBursts`, `TestGrayFailureServing`, `TestChaosGrayFailure`, `internal/qos` tests |
@@ -451,7 +471,7 @@ It runs on Linux only. On macOS, `make e2e` runs it in Docker.
 | Two SIGUSR2 upgrades in a row under load with **0 failed queries**. The admin listener moves too | `TestZeroLossUpgrade` |
 | A wildcard bind replies from the address that was queried | `TestWildcardBindReplySource` |
 | Sustained load with 0 timeouts, 0 wrong answers and 0 kernel UDP drops | `TestLoadZeroErrors` |
-| OTLP export decoded with the official protobufs. ~45 series with 301 domains. Final flush on shutdown. Every log line is an OTel log record | `TestTelemetry` |
+| OTLP export decoded with the official protobufs. 66 series with 301 domains. Final flush on shutdown. Every log line is an OTel log record | `TestTelemetry` |
 | `/healthz` really queries the DNS data path | `TestLiveness` |
 | `gslbd -check` prints the detection, recovery and false-alarm math | `TestCheckMath` |
 | gslbd runs from a CUE file whose comprehension generates the domains. A schema violation on reload is rejected with its file position while the old config keeps serving | `TestCUEConfig` |
@@ -572,6 +592,16 @@ restating before anyone builds for it.
 Loopback flatters the per-core figure, there's no NIC driver, no IRQs and no
 DMA.
 
+**Against others.** On the same NIC, cores and questions, gslbd is 8% to 20%
+faster than Knot DNS on 1 and 4 cores. gdnsd is 8% to 14% faster than gslbd. NSD
+is level with it on plain A records and 3% to 17% faster on signed answers. On 8
+cores gslbd is behind gdnsd and NSD and level with Knot DNS. Everything ran on
+kernel sockets
+([docs/measurements.md](docs/measurements.md), sections 4 and 5). That was v0.3.0.
+The packet path has been rewritten since. On loopback it is 13% to 61% faster
+than v0.3.0 and 4% to 49% faster than gdnsd (section 6). It has not been measured
+on a NIC again, so the ranking above stands until it is.
+
 **What one node is measured at, on a physical NIC.** The server was an AWS
 `c6in.xlarge` (Xeon 8375C, 2 cores, 4 threads, `ena`, kernel 7.0). dnsperf ran
 on a second machine in the same placement group, with 2,000 queries in flight
@@ -622,14 +652,15 @@ Three corrections to the requirement.
    share of measured capacity. Internet paths drop UDP packets no matter what.
    resolvers retry. `TestLoadZeroErrors` enforces exactly this definition per
    node.
-3. **Nothing above two cores is proven on a NIC.** The per-core figure is
-   assumed to hold on 64 cores, and it was measured on two. The next
-   measurement needs a many-core server and several dnsperf machines. To go
-   beyond that, in order.
-   1. Match NIC RSS queues and IRQ affinity to the per-core sockets.
-   2. Pin flows to the CPU of their NIC queue with a reuseport BPF program.
-   3. AF_XDP. The I/O path is 85% of CPU, so this is the big multiplier, and
-      the one place C or Rust would earn a role.
+3. **Nothing above eight cores is proven on a NIC.** On a `c6in.4xlarge` with
+   four dnsperf machines, v0.3.0 did 1.54M q/s on 5 cores (307K each) and 1.72M
+   to 1.85M on 8 (214K to 231K each), where the 8 queues of the NIC were the
+   limit ([docs/measurements.md](docs/measurements.md), section 5). The per-core figure of
+   the plan holds only with a queue for each core. Since then each packet is
+   answered on the CPU that received it, and idle CPUs help (section 6), which has
+   not been on a NIC yet. Beyond that there is AF_XDP. The I/O path is 85% of
+   CPU, so this is the big multiplier, and the one place C or Rust would earn a
+   role.
 
 ## Why it is fast
 
@@ -639,7 +670,10 @@ Three corrections to the requirement.
 | An immutable `Snapshot` behind one `atomic.Pointer` | Readers take no locks. Reload builds a new snapshot and swaps it in. |
 | Health stored as `atomic.Bool` on each backend | The DNS path does one atomic load per backend, with no map, string key or mutex. A health flip rebuilds nothing. |
 | `math/rand/v2` top-level functions | A per-thread generator. OpenGSLB serializes every weighted query on one mutex. |
-| Linux, one `SO_REUSEPORT` socket per core, one reader each | The kernel spreads packets across cores, with no shared socket and no channel hand-off. |
+| Linux, one `SO_REUSEPORT` socket and one pinned thread per CPU, and a BPF program that picks the socket of the CPU that received the packet | A packet stays on one CPU from the interrupt to the answer (affinity-accept [65]). No shared socket and no channel hand-off. |
+| Threads wait in `ppoll` themselves, outside Go's netpoller, with system calls the scheduler does not see | A batch of 64 takes the kernel tens of microseconds. Go takes such a call for a blocked one and hands its work to another thread, over and over. |
+| A thread with nothing to do takes a batch from one that is behind (work stealing [66]) | A network card that puts all packets on two of four CPUs no longer halves the capacity. |
+| Queries that need a new signature wait in a line of their own, and each thread makes one between two batches [72][73] | A signature costs over 100 times as much as an answer, and with affinity and several answers clients decide how many are needed. Next to as many as the server can make, the median of all other queries went from 19 ms to 0.1 ms ([docs/measurements.md](docs/measurements.md), section 3). |
 | Counter shards per goroutine, padded to 128 bytes | No cache-line ping-pong. Shards are summed only when scraped. |
 | `runtime/metrics` instead of `ReadMemStats` | Scraping doesn't stop the world. |
 
@@ -924,6 +958,8 @@ location is not in the server yet. Sources are in [References](#references).
 | Sticky pick | `state.pickRank`, `state.negLn` | $`O(n)`$, about 10 ns per backend |
 | Large pools, above 16 with affinity | roadmap | $`O(1)`$ per query, $`O(M)`$ per health event |
 | Slow start | `state.group`, `state.rampWeight` | $`O(1)`$ |
+| Records that follow health | `state.Records.Live` | $`O(\mathrm{records})`$ while backends are up. One signature for each change of health |
+| Shared overrides, last writer wins [68][69], with clocks that never run back [70][71] | `state.Pins.Merge` | $`O(\mathrm{overrides})`$ per peer and second, off the query path |
 | False alarms on a Gilbert channel | `qos.Gilbert`, `config.Check.Math`, `gslbd -check` | $`O(\mathrm{fall})`$ |
 | Gray failure, CUSUM | `qos.Cusum`, `health.detector` | $`O(1)`$ per probe. Chain solve of $`2H`$ states, at check time only |
 | Probe capacity | `config.ProbeConcurrency`, startup warning, chaos test | $`O(\mathrm{targets})`$ at load |
@@ -1125,7 +1161,10 @@ check of interval 2 s, fall 3 and rise 2, and 1% loss, the old line says a
 healthy backend is marked down once in 561 hours. In bursts of three probes it
 is once in 22 minutes. The old number was wrong by a factor of 1500. `-check`
 now prints both, and the tests run the real checker against the exact answer
-of the model (`TestFailureDetectorBursts`).
+of the model (`TestFailureDetectorBursts`). Over the internet, three nodes in
+three regions made 1,249 false downs where the model says 1,306, and 12,000
+failovers matched the predicted timing within 1%
+([docs/measurements.md](docs/measurements.md)).
 
 The number is not a bug of the detector. A burst of three failed probes is, to
 a client, an outage of six seconds, and marking the backend down for it is
@@ -1170,7 +1209,7 @@ under real packet loss.
 | Simulation, 20 h of probes (`TestGrayFailureServing`) | 96.7% | 27.6% |
 | Real loss, tc netem (`TestChaosGrayFailure`) | 94% | 29% |
 | Dead backend taken out after | 3 probes | 4 probes |
-| 50% loss, found after | 28 s | 16 s (interval 2 s) |
+| 50% loss, found after | 35 s | 20 s (interval 2 s, timeout 1 s) |
 
 A healthy backend with 1% loss is marked down by the cusum no more often than
 `false_down_every`, with independent loss, by construction. With bursts it
@@ -1191,7 +1230,7 @@ profile already says so. In $`C(B) = a + b/B`$.
 
 - b is the cost of one syscall pair. Batching has already reduced it to
   noise.
-- The DNS logic is 70 ns of the 810 ns per query.
+- The DNS logic is about 90 ns of the 810 ns per query on loopback.
 - What remains is a, about 800 ns of kernel work for each packet, skb
   allocation, routing, socket lookup, and copies.
 
@@ -1199,12 +1238,20 @@ Only leaving that kernel path reduces a. Rewriting the handler, in Go or
 in another language, cannot. The changes that are left, in the order of
 the measured return, are these.
 
-1. **Steer each packet to the core that reads it.** One `SO_REUSEPORT`
-   socket per core, a `SO_ATTACH_REUSEPORT_CBPF` program that returns the
-   current CPU, RSS/IRQ affinity, and NUMA-local NICs. This avoids
-   cross-core wakeups. Cloudflare went from 370K to 1.4M pps with this
-   family of changes. It can't be measured on loopback, so it isn't built
-   (E2E rule).
+1. **Answer each packet on the core that received it.** Done. One `SO_REUSEPORT`
+   socket and one pinned thread per CPU, and a `SO_ATTACH_REUSEPORT_CBPF`
+   program that returns the socket of the current CPU. This avoids cross-core
+   wake-ups. It is on when gslbd may use as many CPUs as it has threads, and the
+   log line `dns listening` says so (`cpu_steering`). A strict version would
+   leave CPUs idle when the network card has fewer queues than there are CPUs.
+   So a thread with an empty socket looks for one that is behind before it
+   sleeps, and a thread that gets two full batches in a row wakes a sleeping
+   one. A wake-up costs about as much as a small batch, so waiting for the second
+   batch costs at most twice the best possible choice, whatever comes next
+   (the ski rental argument, [67]). Loopback shows what it is worth when packets
+   arrive on fewer CPUs than answer ([docs/measurements.md](docs/measurements.md),
+   section 6). On a NIC with 8 queues and 8 cores, 16% of the CPU was idle while
+   the queues were full, so there it can gain at most about 1.2x.
 2. **XDP for filtering (done) and AF_XDP for the data path.** The filter
    shows the order of magnitude, a flood that cost about 4 cores costs
    0.02 CPU-s once it dies in the kernel. For the queries that remain,
@@ -1236,13 +1283,17 @@ atomic shards, which are read only at collection time (every 10 s for OTLP,
 or per scrape).
 
 **Fixed cardinality.** Metrics carry no domain, backend, client or name
-attribute. With 10 or 100,000 domains, gslbd exports the same ~45 series.
+attribute. With 10 or 100,000 domains, gslbd exports the same ~65 series.
 
 | Metric | Attributes | Series |
 |---|---|---|
 | `gslb.dns.queries` | `dns.rcode`, `network.transport` | 14 |
-| `gslb.dns.dropped` | `reason` (malformed, response, tcp_capacity) | 3 |
+| `gslb.dns.dropped` | `reason` (malformed, response, tcp_capacity, stale, send_buffer, send_error, signing) | 7 |
 | `gslb.dns.truncated`, `gslb.dns.no_backend` | none | 2 |
+| `gslb.dns.helped`, queries answered by another CPU than the one that received them. A high share means that the network card spreads packets unevenly | none | 1 |
+| `gslb.dns.error_reports`, what resolvers reported (RFC 9567). Any `dnssec` deserves an alert | `error` (dnssec, network, other) | 3 |
+| `gslb.config.info`, always 1. Nodes that should answer alike have the same digest, so alert on `count(count by (digest) (gslb_config_info)) > 1` | `digest` | 1 |
+| `gslb.override.peer_reads` | `result` | 2 |
 | `gslb.health.checks` | `result` (success, failure, local_error) | 3 |
 | `gslb.health.check.duration` (exponential histogram) | none | 1 |
 | `gslb.health.targets`, `gslb.backends{state}`, `gslb.domains{state}` | state | 6 |
@@ -1365,10 +1416,12 @@ An annotated configuration is in [examples/gslb.yaml](examples/gslb.yaml).
 
 ## Release
 
-The first public release is `v0.1.0`. The current release is `v0.3.0`.
+The first public release is `v0.1.0`. The current release is `v0.4.0`.
 Semantic versioning uses `0.1.0` for the first release of software that
 runs. `0.0.1` means the program is not ready to run. While the major
 version stays 0, the configuration and the metrics can still change.
+
+What each release changes is in [CHANGELOG.md](CHANGELOG.md).
 
 A tag `vX.Y.Z` on `main` is what publishes the release. The workflow builds
 one image and the binaries are copied out of that image, so the tarball and
@@ -1383,7 +1436,11 @@ are `linux/amd64`, `linux/arm64` and `linux/s390x`, because those are the
 platforms in the Red Hat base. ppc64le and riscv64 are not in that base,
 so they are not published.
 
-The image is `ghcr.io/bulzn/gslbd` tagged `0.3.0` and `0.3`. Pin the digest.
+From v0.4.0 on, the image and the files are signed, with provenance that says
+which commit and workflow built them.
+[Verify a release](docs/cloud-native.md#verify-a-release) has the commands.
+
+The image is `ghcr.io/bulzn/gslbd` tagged `0.4.0` and `0.4`. Pin the digest.
 There is no `latest` tag, because a moving tag is not a version.
 
 ## Run
@@ -1394,6 +1451,9 @@ go build -o gslbd ./cmd/gslbd
 ./gslbd -config examples/gslb.yaml
 dig @127.0.0.1 -p 5353 app.gslb.example.com A
 ```
+
+For the XDP filter, run `make bpf` first, which needs Docker. Without it, a
+configuration with `xdp` in it does not start.
 
 A host install uses [deploy/gslbd.service](deploy/gslbd.service). A single
 container uses [deploy/compose.yaml](deploy/compose.yaml). Kubernetes is
@@ -1440,7 +1500,7 @@ container uses [deploy/compose.yaml](deploy/compose.yaml). Kubernetes is
     Set `lifecycle.pins_file` to keep overrides across restarts, otherwise a
     restart clears them. An entry at weight 100 is written as a bare state
     string, the 0.1 format, so a rollback to 0.1 can read the file.
-    Overrides are per process, so on several nodes set them on each one.
+    Overrides are per process, unless `health.share_overrides` is on, see below.
     Each accepted change is logged (`override set`, with `who`, `addr`,
     `from`, `to` and `remote`), which is the record of who steered traffic
     by hand. Set `lifecycle.admin_token`, or `GSLBD_ADMIN_TOKEN`, before
@@ -1469,6 +1529,36 @@ container uses [deploy/compose.yaml](deploy/compose.yaml). Kubernetes is
     - Writes come from loopback only, so the reporter runs on the gslbd host,
       or as a second container in its pod. It uses the admin token, so it can
       do everything else that token allows.
+- **Several nodes.** `health.peers` lists the admin URLs of the others.
+  - A backend goes down when a majority of the nodes says so.
+  - `health.share_overrides: true` makes an override that is set on one node
+    hold on all. Every node reads its peers once a second, and once before its
+    first answer, for which it waits up to 3 seconds. The newest change wins, there is no primary, and a node that
+    is reached only through another gets it too. Every node needs the same
+    admin token, of at least 32 characters (`openssl rand -hex 16`). It is never
+    sent: a peer proves that it has it. With a pins file, 0.3 and older cannot
+    read what this writes, so delete the file before going back to them.
+  - Reports (`/api/v1/reports`) are not shared. The reporter tells every node.
+- **Records.** SRV, NAPTR, HTTPS and other data, as in a zone file, with every
+  name in full.
+
+  ```yaml
+  records:
+    - {name: app.gslb.example.com, type: HTTPS, ttl: 300, data: ['1 . alpn="h2,h3"']}
+    - name: _sip._tcp.gslb.example.com
+      type: SRV
+      data:
+        - "10 50 5060 eu.gslb.example.com."
+        - "20 50 5060 us.gslb.example.com."
+  ```
+
+  When `eu.gslb.example.com` is a domain here and none of its backends is up, the
+  first SRV record is not answered. When that holds for all of them, all are
+  answered. The default TTL is 30 seconds, as for a domain, because these records
+  follow health too.
+- **Error reports.** `error_reports: er.ops.example.net` in a zone asks resolvers to
+  report there what goes wrong with it. When that name lies in another, unsigned
+  zone of the same configuration, gslbd takes the reports itself.
 - **Configuration in CUE.** see [examples/gslb.cue](examples/gslb.cue).
   Comprehensions generate a domain per service and a backend per site.
   Operators can validate without gslbd.
@@ -1528,10 +1618,12 @@ container uses [deploy/compose.yaml](deploy/compose.yaml). Kubernetes is
   item 3). k8gb takes health from Pod readiness. gslbd probes actively, and
   a controller can feed it readiness through the reports API. That controller
   is not written.
-- **Zone transfers, and record types beyond A/AAAA/SOA/NS (plus the DNSSEC
-  types a signed zone needs).** not built. Static records (for example,
-  in-zone NS addresses) are domains without a check. DNSSEC itself is
-  built. See [docs/compliance.md](docs/compliance.md#dnssec).
+- **Zone transfers, delegations, CNAME and wildcards.** Not built. Static
+  addresses (for example those of name servers in the zone) are domains without
+  a check, and other data goes into `records`. DNSSEC is built. See
+  [docs/compliance.md](docs/compliance.md#dnssec).
+- **VRRP, CARP and BFD.** They belong to keepalived, BIRD or FRR on the host. gslbd
+  gives them `/readyz` and routes to export.
 
 ## Roadmap
 
@@ -1563,9 +1655,10 @@ exists.
 3. **A write API with persisted overrides.** Done. Drain, force up, force
    down and weight, per address, in `PUT /api/v1/pins/<address>`, kept in
    `lifecycle.pins_file`. It's gdnsd's `admin_state` with an API in front.
-4. **AF_XDP data path and CBPF CPU steering**, measured on real NICs with
-   dnsperf. Precomputed O(1) selection tables come with it (needed anyway
-   for pools above ~16 backends with affinity).
+4. **AF_XDP data path**, measured on real NICs with dnsperf. Precomputed O(1)
+   selection tables come with it (needed anyway for pools above ~16 backends
+   with affinity). Steering packets to the CPU that answers them is done, and
+   needs a measurement on a NIC.
 5. **Topology from data.** The loader is done. `geoip.database` is an MMDB
    file, and a region lists `countries` and `continents` next to its
    `networks`. Configured prefixes are matched first, then the database.
@@ -1616,7 +1709,7 @@ exists.
 | [internal/config/](internal/config/) | YAML config, defaults and validation |
 | [internal/health/](internal/health/) | Probes and the atomic health verdicts |
 | [internal/state/](internal/state/) | The immutable snapshot and the selection algorithm |
-| [internal/dnsserver/](internal/dnsserver/) | Wire-format responder, UDP/TCP serving. `unsafe` exists only in `udp_linux.go`. |
+| [internal/dnsserver/](internal/dnsserver/) | Wire-format responder, UDP/TCP serving. `unsafe` exists only in the Linux packet path, `udp_linux.go`. |
 | [internal/admin/](internal/admin/) | Admin HTTP, liveness, readiness, Prometheus, status and override API, the operator page (`page/`), pprof |
 | [internal/telemetry/](internal/telemetry/) | Exponential histograms, metric model, OTLP/JSON exporter, OTel log handler |
 | [internal/querylog/](internal/querylog/) | VSL-style live query log and its query language |
@@ -1626,12 +1719,16 @@ exists.
 | [internal/rrl/](internal/rrl/) | Response Rate Limiting (GCRA, lock-free shared table) |
 | [internal/dnssec/](internal/dnssec/) | Zone signing, BIND key files, NSEC, CDS/CDNSKEY, CSYNC |
 | [internal/sim/](internal/sim/) | Deterministic simulation (wasip1 guest, wazero host) |
-| [internal/xdpfilter/](internal/xdpfilter/), [docs/xdp.md](docs/xdp.md) | XDP pre-filter, C source in `bpf/`, committed bpf2go objects, Go loader (cilium/ebpf), and its reference |
+| [internal/xdpfilter/](internal/xdpfilter/), [docs/xdp.md](docs/xdp.md) | XDP pre-filter, C source in `bpf/` (`make bpf` compiles it), Go loader (cilium/ebpf), and its reference |
 | [scripts/fips-build.sh](scripts/fips-build.sh) | The FIPS build the image and `TestFIPS` both run |
 | [deploy/](deploy/), [Dockerfile](Dockerfile), [scripts/kind-e2e.sh](scripts/kind-e2e.sh) | Image, Kubernetes manifests, real-cluster test |
 | [docs/cloud-native.md](docs/cloud-native.md) | CNCF, twelve-factor, OpenTelemetry and OpenSSF map |
 | [e2e/](e2e/) | End-to-end suite against the real binary |
+| [docs/measurements.md](docs/measurements.md) | Failover, false alarms, throughput and scaling over a real network, against other DNS servers |
+| [scripts/failover/](scripts/failover/), [scripts/dnsload/](scripts/dnsload/), [scripts/compare/](scripts/compare/) | The tools that measured it |
 | [docs/compliance.md](docs/compliance.md) | RFC, ICANN KINDNS and OSI-layer compliance matrix, with the test for each item |
+| [docs/threat-model.md](docs/threat-model.md) | Who acts on the server, its interfaces, what can go wrong and what stands against it |
+| [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [MAINTAINERS.md](MAINTAINERS.md) | What changed, how to report a vulnerability, what a change needs, who has access |
 | [examples/](examples/) | Annotated configuration |
 
 The tree began from Google Seesaw. That code has been removed. The
@@ -1654,7 +1751,7 @@ GPL-3.0-or-later. From those, ideas only.
 
 ## References
 
-Sources 1 to 51, 63 and 64 were read at the original. Sources 52 to 62 were checked against Crossref for title, venue, pages and year. The results used from them (Page's CUSUM, Moustakides' optimality, Lorden's bound, the Gilbert channel, systematic sampling) are textbook ones, and each is checked here by a test against an exact computation or a simulation.
+Sources 1 to 51, 63 and 64 were read at the original. Sources 52 to 62 and 65 to 71 were checked against Crossref for title, venue, pages and year. The results used from them (Page's CUSUM, Moustakides' optimality, Lorden's bound, the Gilbert channel, systematic sampling) are textbook ones, and each is checked here by a test against an exact computation or a simulation.
 
 1. Thaler, Ravishankar. *Using Name-Based Mappings to Increase Hit Rates.* IEEE/ACM ToN, 1998. https://doi.org/10.1109/90.663936
 2. Schindelhauer, Schomaker. *Weighted Distributed Hash Tables.* SPAA 2005. https://forum.cone.informatik.uni-freiburg.de/pubs/WDHT.pdf
@@ -1696,6 +1793,15 @@ Sources 1 to 51, 63 and 64 were read at the original. Sources 52 to 62 were chec
 62. Madow. *On the Theory of Systematic Sampling, II.* Annals of Mathematical Statistics 20(3):333-354, 1949. https://doi.org/10.1214/aoms/1177729988
 63. Lewandowski. *Load Balancing at the Frontend.* Site Reliability Engineering, chapter 19, Google. https://sre.google/sre-book/load-balancing-frontend/
 64. Forero Cuervo. *Load Balancing in the Datacenter.* Site Reliability Engineering, chapter 20, Google. https://sre.google/sre-book/load-balancing-datacenter/
+65. Pesterev, Strauss, Zeldovich, Morris. *Improving Network Connection Locality on Multicore Systems.* EuroSys 2012. https://doi.org/10.1145/2168836.2168870
+66. Prekas, Kogias, Bugnion. *ZygOS: Achieving Low Tail Latency for Microsecond-scale Networked Tasks.* SOSP 2017. https://doi.org/10.1145/3132747.3132780
+67. Karlin, Manasse, Rudolph, Sleator. *Competitive Snoopy Caching.* Algorithmica 3:79-119, 1988. https://doi.org/10.1007/BF01762111
+68. Shapiro, Preguiça, Baquero, Zawirski. *Conflict-Free Replicated Data Types.* SSS 2011. https://doi.org/10.1007/978-3-642-24550-3_29
+69. Demers et al. *Epidemic Algorithms for Replicated Database Maintenance.* PODC 1987. https://doi.org/10.1145/41840.41841
+70. Lamport. *Time, Clocks, and the Ordering of Events in a Distributed System.* Communications of the ACM 21(7):558-565, 1978. https://doi.org/10.1145/359545.359563
+71. Kulkarni, Demirbas, Madappa, Avva, Leone. *Logical Physical Clocks.* OPODIS 2014. https://doi.org/10.1007/978-3-319-14472-6_2
+72. Demoulin, Fried, Pedisich, Kogias, Loo, Phan, Zhang. *When Idling is Ideal: Optimizing Tail-Latency for Heavy-Tailed Datacenter Workloads with Perséphone.* SOSP 2021. https://doi.org/10.1145/3477132.3483571
+73. Kaffes, Chong, Humphries, Belay, Mazières, Kozyrakis. *Shinjuku: Preemptive Scheduling for µsecond-scale Tail Latency.* NSDI 2019. https://www.usenix.org/conference/nsdi19/presentation/kaffes
 - Vinyl Cache documentation, probes https://vinyl-cache.org/docs/trunk/reference/vcl-probe.html, directors https://vinyl-cache.org/docs/trunk/reference/vmod_directors.html, VTC https://vinyl-cache.org/docs/trunk/reference/vtc.html
 
 ## License

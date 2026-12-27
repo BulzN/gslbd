@@ -49,7 +49,7 @@ The binary contains the Go standard library and the modules below. Their license
 
 The operator page is written in this repository: Go templates and one stylesheet in `internal/admin/page`, with no JavaScript, no fonts and no third-party code, so it adds nothing to this list.
 
-Two conditions follow from these licenses. The MIT and BSD licenses require that the copyright notice and the license text travel with the software. The Apache license requires the same, and it also requires that the contents of any NOTICE file be kept. The two YAML modules carry one. A person who distributes the binary or the container image should include these notices. The command `make sbom` writes a software bill of materials that lists every component and its declared license, and it is the right starting point.
+Two conditions follow from these licenses. The MIT and BSD licenses require that the copyright notice and the license text travel with the software. The Apache license requires the same, and it also requires that the contents of any NOTICE file be kept. The two YAML modules carry one. From v0.4.0 on, the image holds all of them in `/licenses` and each release tarball in `licenses/`, collected by `scripts/notices.sh` from the modules that are in the binary. Releases up to v0.3.0 lack them. A person who passes the binary on should pass that directory on too. `make vuln` fails when a dependency has a license other than MIT, BSD, ISC or Apache-2.0.
 
 Apache-2.0 code may be combined into an AGPL-3.0 work. The reverse is not true, so a project that wants to reuse `gslbd` code under the Apache license cannot do so.
 
