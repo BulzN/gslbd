@@ -182,18 +182,14 @@ func run() error {
 	reg.Register(dns.Collect)
 
 	if cfg.XDP.Interface != "" {
-		var old *xdpfilter.Attachment
+		c := xdpConfig(cfg, &d.secrets)
 		if in != nil {
-			old = in.xdp
+			c.Old = in.xdp
 		}
-		if err := d.attachXDP(cfg, dns, old); err != nil {
+		defer d.detachXDP(dns)
+		if err := d.attachXDP(c, dns); err != nil {
 			return fmt.Errorf("xdp: %w", err)
 		}
-		defer func() {
-			if f := d.xdp.Load(); f != nil {
-				_ = f.Close()
-			}
-		}()
 		reg.Register(func(add func(telemetry.Metric)) {
 			if f := d.xdp.Load(); f != nil {
 				f.Collect(add)
@@ -301,13 +297,14 @@ loop:
 				log.Error("upgrade failed; still serving", "err", err)
 				if f != nil {
 					// The new process may have got as far as replacing the program.
-					a, err := f.Attachment()
-					if err == nil {
-						err = d.attachXDP(cfg, dns, a)
+					d.xdp.Store(nil)
+					c := f.Config()
+					var err error
+					if c.Old, err = f.Attachment(); err == nil {
+						err = d.attachXDP(c, dns)
 					}
 					if err != nil {
-						d.xdp.Store(nil)
-						log.Error("xdp: re-attach after the failed upgrade", "err", err)
+						log.Error("xdp: re-attach after the failed upgrade", "err", err, "filter", d.xdp.Load() != nil)
 					}
 					_ = f.Close()
 				}
@@ -495,15 +492,19 @@ func (d *daemon) reload(path string, running *config.Config) {
 		return
 	}
 	d.reloads[0].Add(1)
-	if cfg.XDP.Bypass && !running.XDP.Bypass {
-		d.log.Warn("xdp.bypass turned on; restart to apply it")
-	}
-	if f := d.xdp.Load(); f != nil && cfg.XDP.Interface == running.XDP.Interface {
+	if cfg.XDP.Interface != running.XDP.Interface {
+		d.log.Warn("xdp.interface changed; restart to apply it")
+	} else if f := d.xdp.Load(); f != nil {
+		has := f.Config()
+		if cfg.XDP.Mode != has.Mode {
+			d.log.Warn("xdp.mode changed; restart to apply it")
+		}
+		if cfg.XDP.Bypass && !has.Bypass {
+			d.log.Warn("xdp.bypass turned on; restart to apply it")
+		}
 		if err := f.Update(xdpConfig(cfg, &d.secrets)); err != nil {
 			d.log.Error("xdp: update", "err", err)
 		}
-	} else if cfg.XDP.Interface != running.XDP.Interface {
-		d.log.Warn("xdp.interface changed; restart to apply it")
 	}
 	d.log.Info("configuration reloaded", "generation", d.snap.Load().Generation, "domains", len(cfg.Domains), "sha256", digest)
 }

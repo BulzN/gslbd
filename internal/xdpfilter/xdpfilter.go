@@ -39,14 +39,15 @@ type Config struct {
 	// UnverifiedPerCPU is the budget, per receiving CPU, for queries
 	// without a valid server cookie; 0: none.
 	UnverifiedPerCPU float64
-	// L3 is set for interfaces without a link-layer header; Attach sets it
-	// from the interface type.
-	L3 bool
+	// L3 is set for interfaces without a link-layer header, and MAC is the
+	// address of the others; Attach sets both from the interface.
+	L3  bool
+	MAC [6]byte
 	// WallClock replaces time.Now for cookie timestamps (tests).
 	WallClock func() time.Time
 
-	// Bypass hands queries for Listen to the sockets given to SetSocket. An
-	// unspecified address stands for every address of the host.
+	// Bypass hands queries for Listen that arrive for MAC to the sockets given to
+	// SetSocket. An unspecified address stands for every address of the host.
 	Bypass bool
 	Listen []netip.AddrPort
 
@@ -77,7 +78,7 @@ type Filter struct {
 	cfg    Config
 	exempt map[netip.Prefix]bool
 	own    map[addrPort]bool
-	queues int // receive queues of the interface
+	queues int // of the interface that can have a socket
 	index  int // of the interface
 	stop   chan struct{}
 	done   chan struct{}
@@ -98,7 +99,7 @@ func Load(c Config) (*Filter, error) {
 	}
 	queues := 1
 	if c.Bypass {
-		queues = max(1, receiveQueues(c.Interface))
+		queues = max(1, socketQueues(c.Interface))
 	}
 	spec.Maps["xsks"].MaxEntries = uint32(queues) //nolint:gosec // small and positive
 	f := &Filter{queues: queues, own: map[addrPort]bool{}, exempt: map[netip.Prefix]bool{}, stop: make(chan struct{}), done: make(chan struct{})}
@@ -148,8 +149,16 @@ func (f *Filter) keepClock() {
 	}
 }
 
+// Config returns what the filter runs with.
+func (f *Filter) Config() Config {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cfg
+}
+
 // Update applies new limits and exempt networks to the running program;
-// nothing is detached or reloaded.
+// nothing is detached or reloaded. What belongs to the attachment or to the
+// sockets of the server stays as it is.
 //
 // The program reads the settings struct while this writes it, and a map
 // update is not atomic over the whole struct. A reader can therefore see a
@@ -164,7 +173,9 @@ func (f *Filter) Update(c Config) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.link != nil {
-		c.L3 = f.cfg.L3 // a property of the attached interface
+		was := f.cfg
+		c.Interface, c.Mode, c.L3, c.MAC, c.Entries, c.noFrags = was.Interface, was.Mode, was.L3, was.MAC, was.Entries, was.noFrags
+		c.Listen, c.Ports, c.Bypass = was.Listen, was.Ports, was.Bypass && c.Bypass // can be turned off
 	}
 	if err := f.putSettings(c); err != nil {
 		return err
@@ -238,6 +249,9 @@ func (f *Filter) putSettings(c Config) error {
 	s.V6MaskLo = binary.NativeEndian.Uint64(m6[8:16])
 	m4 := net.CIDRMask(c.V4Bits, 32)
 	s.V4Mask = binary.NativeEndian.Uint32(m4) // compared with the raw network-order address
+	for i := range s.Mac {
+		s.Mac[i] = binary.NativeEndian.Uint16(c.MAC[2*i:])
+	}
 	for i, p := range c.Ports {
 		s.Ports[i] = binary.NativeEndian.Uint16(binary.BigEndian.AppendUint16(nil, p))
 	}
@@ -255,6 +269,9 @@ func (f *Filter) putOwn(c Config) error {
 				hosts = hostAddrs(l.Addr().Is4())
 			}
 			for _, a := range hosts {
+				if a.IsLoopback() { // nobody may send to it from outside
+					continue
+				}
 				want[addrPort{Addr: a.As16(), Port: [2]uint8(binary.BigEndian.AppendUint16(nil, l.Port()))}] = true
 			}
 		}
@@ -289,8 +306,11 @@ func hostAddrs(only4 bool) []netip.Addr {
 	return out
 }
 
-// Queues returns the index of the interface and how many receive queues it has.
-func (f *Filter) Queues() (ifindex, queues int) { return f.index, f.queues }
+// Queues returns the index of the interface and how many of its queues can have a
+// socket, or why none can.
+func (f *Filter) Queues() (ifindex, queues int, err error) {
+	return f.index, f.queues, noBypass(f.index, f.Config().L3)
+}
 
 // SetSocket gives the queries of one receive queue to an AF_XDP socket.
 func (f *Filter) SetSocket(queue, fd int) error {

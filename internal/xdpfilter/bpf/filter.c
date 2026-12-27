@@ -73,6 +73,7 @@ struct settings {
 	__u8 has_prev;        // 1: pk0/pk1 hold a previous secret to also try
 	__u8 bypass;          // 1: hand queries to the AF_XDP sockets in xsks
 	__u16 ports[4];       // DNS ports, network byte order; 0: unused
+	__u16 mac[3];         // of the interface
 	__u16 pad;
 };
 
@@ -366,6 +367,7 @@ int dns_filter(struct xdp_md *ctx)
 
 	void *l3 = data;
 	__u16 proto;
+	int ours = 0; // sent to the MAC address of this interface
 	if (cfg->l3) {
 		__u8 *v = data;
 		if ((void *)(v + 1) > end)
@@ -383,6 +385,8 @@ int dns_filter(struct xdp_md *ctx)
 			return XDP_PASS;
 		proto = eth->h_proto;
 		l3 = eth + 1;
+		__u16 *to = data;
+		ours = to[0] == cfg->mac[0] && to[1] == cfg->mac[1] && to[2] == cfg->mac[2];
 #pragma unroll
 		for (int i = 0; i < 2; i++) { // 802.1Q / 802.1ad tags
 			if (proto != bpf_htons(ETH_P_8021Q) && proto != bpf_htons(ETH_P_8021AD))
@@ -402,7 +406,7 @@ int dns_filter(struct xdp_md *ctx)
 	int srclen = 0;
 	struct addr_port dst = {};
 	__u64 frame = end - data;
-	int plain = cfg->bypass && !cfg->l3 && l3 == data + sizeof(struct ethhdr) && frame <= MAX_FRAME;
+	int plain = cfg->bypass && ours && l3 == data + sizeof(struct ethhdr) && frame <= MAX_FRAME;
 	__u16 l3len;
 
 	if (proto == bpf_htons(ETH_P_IP)) {

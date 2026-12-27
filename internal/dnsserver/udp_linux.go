@@ -92,9 +92,9 @@ func (s *Server) serveUDP(g *readers, i int, w *worker, pktinfo bool) {
 				}
 			}
 			if by.stop.Load() {
-				by.finish(w)
 				direct, r.wait = nil, r.wait[:2]
-				r.bypass.Store(nil)
+				r.bypass.Store(nil) // before finish, because after it there may be a new one
+				by.finish(w)
 			} else if by.serve(w) && turn%16 != 0 {
 				continue // look at the socket now and then, it gets the odd packet
 			}

@@ -266,7 +266,7 @@ xdp:
 
 A query that passes the filter goes to `gslbd` through an AF_XDP socket, and the reply goes back to the driver the same way. Both leave out the network stack of the kernel. The answers are the same, byte for byte, because the same code makes them (`TestXDPBypass`, `TestBypassFrames`).
 
-It takes a query only if it is a plain one: UDP over IPv4 without options or over IPv6 without extension headers, not a fragment, on Ethernet without a VLAN tag, in one buffer, for an address and port on which `gslbd` listens. Everything else takes the kernel's way, to the sockets that stay open as before. That includes TCP, other interfaces, and all queries while the bypass is not up. New addresses of the host are found within 30 seconds, and until then their queries take the kernel's way too.
+It takes a query only if it is a plain one: UDP over IPv4 without options or over IPv6 without extension headers, not a fragment, on Ethernet without a VLAN tag, in one buffer, for the MAC address of the interface and an address and port on which `gslbd` listens (`TestBypassTakes`). Everything else takes the kernel's way, to the sockets that stay open as before. That includes TCP, other interfaces, and all queries while the bypass is not up. New addresses of the host are found within 30 seconds, and until then their queries take the kernel's way too.
 
 The gain on a network card is in [measurements.md](measurements.md#4-v040-and-the-bypass-on-a-network-card).
 
@@ -275,11 +275,13 @@ The gain on a network card is in [measurements.md](measurements.md#4-v040-and-th
 | Item | Requirement | Otherwise |
 |---|---|---|
 | Interface | Ethernet, MTU of 1500 or more. The `ena` driver of the kernel wants 3498 or less | `gslbd` does not start |
+| | No VLAN interfaces on top of it. The network card takes the tag out of the packet, so the program cannot tell, and the replies would leave without a tag | `gslbd` does not start |
+| | No bond. Its packets belong to the queues of the interfaces in it | `gslbd` does not start |
 | `dns.max_udp_size` | 1452 or less, so that every reply fits one frame | The configuration is refused |
-| Capabilities | Those of the filter, and CAP_NET_RAW. For the shared memory CAP_IPC_LOCK, or CAP_SYS_RESOURCE, or `LimitMEMLOCK=infinity` in systemd | `gslbd` does not start, and says which |
+| Capabilities | Those of the filter, and CAP_NET_RAW. For the shared memory CAP_IPC_LOCK, or CAP_SYS_RESOURCE, or no limit on locked memory: `LimitMEMLOCK=infinity` in systemd, `--ulimit memlock=-1` in Docker | `gslbd` does not start, and says which |
 | Memory | 16 MB for each receive queue, locked | |
-| Queues | As many receive queues as CPUs, or half as many (section 10.4). `ena` gives XDP at most half of its queues | Queues are shared out over the readers |
-| Zero-copy | A driver that supports it. The log line `xdp bypass on` says `zero_copy` | The kernel copies each packet, which still leaves out its network stack |
+| Queues | As many receive queues as CPUs, or half as many (section 10.4). `ena` gives XDP at most half of its queues | Queues are shared out over the readers. A receive queue without a send queue of the same number stays with the kernel |
+| Zero-copy | A driver that supports it, and not `mode: generic`. The log line `xdp bypass on` says `zero_copy` | The kernel copies each packet, which still leaves out its network stack |
 
 `ena` in Linux 7.0 has no zero-copy. The driver that Amazon publishes has it (measured with 3.0.0), for frames of one page. That is why a frame here is 4 KiB.
 
@@ -290,7 +292,9 @@ The gain on a network card is in [measurements.md](measurements.md#4-v040-and-th
 - **The server's own statistics about waiting have a gap.** `gslb.dns.queue.delay` and `dns.shed_after` know nothing about a query on this way, because the frame has no time of arrival. Up to 2,048 queries wait for each queue. More are dropped by the kernel and counted as `receive_ring` in `gslb.dns.dropped`.
 - **An upgrade needs the queues free.** The old process gives them up first, and the kernel's sockets answer until the new one has them. A kernel with lazy RCU callbacks (`CONFIG_RCU_LAZY`) can take 10 seconds for that. No query is lost meanwhile (`TestXDPBypassQueueTaken`).
 - **With zero-copy, an upgrade interrupts the card.** Amazon's driver starts all queues again for each AF_XDP socket that comes or goes. With 8 queues that is 16 times for each upgrade, and about 4% of all queries failed in a test with five upgrades in 14 seconds. Take the node out of the anycast first. Copy mode does not have this.
-- **Turning it on takes a restart or an upgrade,** not a reload.
+- **`/healthz` and the check before announcing anycast routes do not take this way.** They ask from the host itself, through the kernel. If the bypass stopped and the sockets did not, neither would see it. Watch the node from outside too.
+- **Turning it on takes a restart or an upgrade.** A reload can turn it off, at once.
+- **When it cannot come back after a failed upgrade,** the filter stays without it, and the log says so (`TestXDPBypassGone`). The kernel's sockets answer.
 
 ### 10.4 Interrupts
 

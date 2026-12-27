@@ -11,4 +11,6 @@ func Attach(Config) (*Filter, error) { return nil, errors.New("xdp: Linux only")
 // Attachment returns a copy of the filter's hold on its interface.
 func (f *Filter) Attachment() (*Attachment, error) { return nil, errors.New("xdp: Linux only") }
 
-func receiveQueues(string) int { return 1 }
+func noBypass(int, bool) error { return errors.New("xdp: Linux only") }
+
+func socketQueues(string) int { return 1 }

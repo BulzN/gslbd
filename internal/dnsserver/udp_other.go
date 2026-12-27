@@ -45,7 +45,7 @@ func (g *readers) wakeAll() {
 func (g *readers) close() {}
 
 // StartBypass is Linux only.
-func (s *Server) StartBypass(int, int, func(queue, fd int) error) (zeroCopy bool, err error) {
+func (s *Server) StartBypass(int, int, bool, func(queue, fd int) error) (zeroCopy bool, err error) {
 	return false, errors.ErrUnsupported
 }
 

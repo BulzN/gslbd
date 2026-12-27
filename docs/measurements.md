@@ -166,6 +166,9 @@ an ordinary one. It is answered after 4 signatures. In one line it was after all
 - **Cores:** all others are offline. Each CPU has one receive queue, and takes its interrupts. With XDP, `ena` gives at most 8.
 - **Runs:** 3 s each, three rounds, all combinations in a new random order each time, one server at a time.
   1,000 queries open on each client. CPU time is that of the whole host.
+- **Not measured again:** after this campaign the bypass got two changes from a review. The XDP program also compares the
+  MAC address, which is three comparisons of 16 bits for each packet, and in an upgrade the sockets are closed only
+  when the last replies have left.
 
 An earlier campaign compared v0.3.0 with the same servers on a card with 8 queues. This one replaces it. Its tables are in
 [the v0.4.0 version of this file](https://github.com/BulzN/gslbd/blob/v0.4.0/docs/measurements.md).

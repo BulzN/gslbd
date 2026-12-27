@@ -26,10 +26,35 @@ func l3Interface(name string) bool {
 	return t != 1 && t != 772
 }
 
-// receiveQueues counts the receive queues in use.
-func receiveQueues(name string) int {
-	q, _ := filepath.Glob("/sys/class/net/" + name + "/queues/rx-*")
-	return len(q)
+// socketQueues counts the receive queues that also have a send queue. An
+// AF_XDP socket on another one receives, and the kernel never sends its replies.
+func socketQueues(name string) int {
+	rx, _ := filepath.Glob("/sys/class/net/" + name + "/queues/rx-*")
+	tx, _ := filepath.Glob("/sys/class/net/" + name + "/queues/tx-*")
+	return min(len(rx), len(tx))
+}
+
+// noBypass says why the bypass cannot work on an interface. The kernel would not
+// complain, and lose the queries or the replies.
+func noBypass(ifindex int, l3 bool) error {
+	iface, err := net.InterfaceByIndex(ifindex)
+	if err != nil {
+		return err
+	}
+	if l3 || iface.MTU < 1500 {
+		return fmt.Errorf("%s is not Ethernet with an MTU of 1500 or more", iface.Name)
+	}
+	dir := "/sys/class/net/" + iface.Name
+	if _, err := os.Stat(dir + "/bonding"); err == nil {
+		return fmt.Errorf("%s is a bond, and its packets belong to the queues of the interfaces in it", iface.Name)
+	}
+	uppers, _ := filepath.Glob(dir + "/upper_*")
+	for _, u := range uppers {
+		if kind, _ := os.ReadFile(u + "/uevent"); strings.Contains(string(kind), "DEVTYPE=vlan\n") {
+			return fmt.Errorf("%s has VLAN interfaces, and a network card removes the tag before the program can see it", iface.Name)
+		}
+	}
+	return nil
 }
 
 // Attachment returns a copy of the filter's hold on its interface.
@@ -49,7 +74,6 @@ func (f *Filter) Attachment() (*Attachment, error) {
 // it is detached, because the interface has room for one.
 func takeOver(a *Attachment, c Config, ifindex int) link.Link {
 	fd, err := unix.FcntlInt(a.File.Fd(), unix.F_DUPFD_CLOEXEC, 0)
-	_ = a.File.Close()
 	if err != nil {
 		return nil
 	}
@@ -66,16 +90,23 @@ func takeOver(a *Attachment, c Config, ifindex int) link.Link {
 	return nil
 }
 
-// Attach loads the program and attaches it to c.Interface.
-func Attach(c Config) (*Filter, error) {
+// Attach loads the program and attaches it to c.Interface. It closes c.Old.
+func Attach(c Config) (_ *Filter, err error) {
+	var old link.Link
+	defer func() {
+		if err != nil && old != nil {
+			_ = old.Close()
+		}
+	}()
+	if c.Old != nil {
+		defer c.Old.File.Close() //nolint:errcheck // takeOver has made a copy
+	}
 	iface, err := net.InterfaceByName(c.Interface)
 	if err != nil {
 		return nil, err
 	}
 	c.L3 = l3Interface(c.Interface)
-	if c.Bypass && (c.L3 || iface.MTU < 1500) {
-		return nil, fmt.Errorf("bypass needs an Ethernet interface with an MTU of 1500 or more, and %s is none", c.Interface)
-	}
+	copy(c.MAC[:], iface.HardwareAddr)
 	var flags link.XDPAttachFlags
 	switch c.Mode {
 	case "native":
@@ -83,7 +114,6 @@ func Attach(c Config) (*Filter, error) {
 	case "generic":
 		flags = link.XDPGenericMode
 	}
-	var old link.Link
 	if c.Old != nil {
 		old = takeOver(c.Old, c, iface.Index)
 		c.Old = nil

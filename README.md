@@ -969,6 +969,8 @@ The value of a test is what it finds. Some of what these did:
 - `gslbd -check` promised 1,500 times fewer false alarms than loss in bursts causes (section 5.2).
 - An upgrade with the XDP filter lost all traffic for 53 ms on a real network card, up to v0.4.0. The tests with virtual interfaces had lost one query now and then, and that was the clue.
 - Linux itself refuses about one datagram in a million for a socket that is open, when other programs on the host connect sockets all the time. An echo server of 60 lines shows it too.
+- A second reading of the bypass, after every test had passed, found four setups in which it lost queries without a word: a VLAN on top of the interface, a bond, fewer send queues than receive queues, and generic mode with
+  some drivers. gslbd now works in them or refuses to start. All four look healthy from the host itself.
 - Two tests were dishonest and were rewritten. One pretended that overload loses nothing.
 
 ## 12. Capacity
