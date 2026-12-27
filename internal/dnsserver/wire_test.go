@@ -127,7 +127,7 @@ func newFixture(t testing.TB, yaml string) *fixture {
 	}
 	var p atomic.Pointer[state.Snapshot]
 	p.Store(snap)
-	srv := New(&p, Options{MaxUDPSize: cfg.DNS.MaxUDPSize, MaxTCPConns: 8, TCPIdle: time.Second, NSID: []byte(cfg.DNS.NSID), CookieSecret: testSecret},
+	srv := New(&p, Options{MaxUDPSize: cfg.DNS.MaxUDPSize, MaxUDPNoCookie: cfg.DNS.MaxUDPNoCookie, MaxTCPConns: 8, TCPIdle: time.Second, NSID: []byte(cfg.DNS.NSID), CookieSecret: testSecret},
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	f.w = newWorker(srv, srv.shards[0])
 	return f

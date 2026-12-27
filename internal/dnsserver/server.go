@@ -37,6 +37,7 @@ import (
 // Options tunes the server.
 type Options struct {
 	MaxUDPSize           int
+	MaxUDPNoCookie       int // the same for a client that has not proven its address; 0: no difference
 	MaxTCPConns          int
 	MaxTCPConnsPerSource int // RFC 9210 4.5 suggests 25
 	TCPIdle              time.Duration

@@ -3,8 +3,12 @@ package dnsserver
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
+
+	"github.com/miekg/dns"
 )
 
 // The reference vector from the SipHash paper (Aumasson, Bernstein 2012,
@@ -109,5 +113,62 @@ func TestCookieValidity(t *testing.T) {
 	}
 	if v, _ := validCookie(&secret, client, c[:], netip.MustParseAddr("192.0.2.2"), 1000000); v {
 		t.Error("cookie accepted from another client address")
+	}
+}
+
+// With max_udp_size_without_cookie, one spoofed UDP query reflects no more
+// than that. The same question with the server cookie the truncated answer
+// carried, or over TCP, gets the whole answer, and a small answer never needs
+// either.
+func TestUDPLimitWithoutCookie(t *testing.T) {
+	var many []string
+	for i := range 16 {
+		many = append(many, fmt.Sprintf(`{addr: "2001:db8::%x"}`, i+1))
+	}
+	f := newFixture(t, `
+zones: [{name: example.com, ns: [ns1.example.net]}]
+dns: {max_udp_size_without_cookie: 256}
+domains:
+  - {name: big.example.com, max_answers: 16, backends: [`+strings.Join(many, ", ")+`]}
+  - {name: small.example.com, backends: [{addr: "2001:db8::1"}]}
+`)
+	ask := func(name, cookie string, tcp bool) (*dns.Msg, int) {
+		t.Helper()
+		q := newQuery(name, dns.TypeAAAA)
+		q.SetEdns0(1232, false)
+		if cookie != "" {
+			q.IsEdns0().Option = append(q.IsEdns0().Option, &dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: cookie})
+		}
+		raw, err := q.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := f.w.handle(raw, resolver, tcp)
+		m := new(dns.Msg)
+		if err := m.Unpack(out); err != nil {
+			t.Fatal(err)
+		}
+		return m, len(out)
+	}
+	if m, n := ask("big.example.com.", "", false); !m.Truncated || len(m.Answer) != 0 || n > 256 {
+		t.Fatalf("no cookie: %d bytes, TC=%v, %d answers", n, m.Truncated, len(m.Answer))
+	}
+	m, n := ask("big.example.com.", "0123456789abcdef", false)
+	if !m.Truncated || n > 256 {
+		t.Fatalf("client cookie only: %d bytes, TC=%v", n, m.Truncated)
+	}
+	cookie := m.IsEdns0().Option[0].(*dns.EDNS0_COOKIE).Cookie
+	if m, _ := ask("big.example.com.", cookie, false); m.Truncated || len(m.Answer) != 16 {
+		t.Fatalf("server cookie: TC=%v, %d answers", m.Truncated, len(m.Answer))
+	}
+	forged := cookie[:len(cookie)-1] + string("0123456789abcdef"[(strings.IndexByte("0123456789abcdef", cookie[len(cookie)-1])+1)%16])
+	if m, _ := ask("big.example.com.", forged, false); !m.Truncated {
+		t.Fatal("a forged server cookie lifted the limit")
+	}
+	if m, _ := ask("big.example.com.", "", true); m.Truncated || len(m.Answer) != 16 {
+		t.Fatalf("TCP: TC=%v, %d answers", m.Truncated, len(m.Answer))
+	}
+	if m, _ := ask("small.example.com.", "", false); m.Truncated || len(m.Answer) != 1 {
+		t.Fatalf("small answer: TC=%v, %d answers", m.Truncated, len(m.Answer))
 	}
 }

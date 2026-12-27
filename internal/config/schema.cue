@@ -36,6 +36,9 @@ import (
 	dns?: {
 		// RFC 9715 R3: keep UDP responses at or under 1400 octets.
 		max_udp_size?:  int & >=512 & <=1400
+		// The same for a client without a valid DNS cookie, whose address may
+		// be forged. 0: no difference.
+		max_udp_size_without_cookie?: 0 | (int & >=128 & <=1400)
 		max_tcp_conns?: int & >=1
 		// RFC 9210 4.5 suggests 150 total, 25 per source, 10 s idle.
 		max_tcp_conns_per_source?: int & >=1

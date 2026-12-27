@@ -67,7 +67,12 @@ type Listen struct {
 
 // DNS tunes the DNS server.
 type DNS struct {
-	MaxUDPSize           int      `yaml:"max_udp_size"`
+	MaxUDPSize int `yaml:"max_udp_size"`
+	// MaxUDPNoCookie is the largest UDP response for a client without a valid
+	// server cookie (RFC 7873), whose address may be forged. A larger one is
+	// truncated, and a real client asks again over TCP. It bounds what one
+	// spoofed query can reflect. 0: max_udp_size applies to everybody.
+	MaxUDPNoCookie       int      `yaml:"max_udp_size_without_cookie"`
 	MaxTCPConns          int      `yaml:"max_tcp_conns"`
 	MaxTCPConnsPerSource int      `yaml:"max_tcp_conns_per_source"`
 	TCPIdleTimeout       Duration `yaml:"tcp_idle_timeout"`
@@ -519,6 +524,9 @@ func (c *Config) validate() error {
 	// RFC 9715 R3: UDP responses no larger than 1400 octets.
 	if c.DNS.MaxUDPSize < 512 || c.DNS.MaxUDPSize > 1400 {
 		fail("dns.max_udp_size %d: must be 512..1400 (RFC 9715)", c.DNS.MaxUDPSize)
+	}
+	if n := c.DNS.MaxUDPNoCookie; n != 0 && (n < 128 || n > c.DNS.MaxUDPSize) {
+		fail("dns.max_udp_size_without_cookie %d: must be 0 (off) or 128 to max_udp_size, %d", n, c.DNS.MaxUDPSize)
 	}
 	for _, a := range c.Listen.DNS {
 		host, _, err := net.SplitHostPort(a)

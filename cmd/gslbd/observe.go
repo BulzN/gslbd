@@ -157,11 +157,26 @@ func cookieSecret(s string, dst *[16]byte) error {
 	return nil
 }
 
-// printCheckMath shows, per health check, what its parameters mean in time
-// and in false alarms. The first line assumes 1% of the probes of a healthy
-// backend are lost, each on its own. The next ones drop that assumption: the
-// same loss in bursts, which is how it really comes, and a backend that is
-// neither healthy nor dead.
+// printSteer says where a client address is steered, by the lookup the query
+// path uses. For a resolver that sends EDNS Client Subnet that is the address
+// in the option, for the others it is the resolver's own.
+func printSteer(w io.Writer, cfg *config.Config, addr string) error {
+	a, err := netip.ParseAddr(addr)
+	if err != nil {
+		return fmt.Errorf("-geoip: %w", err)
+	}
+	region, by, fallback, err := state.Steer(cfg, a)
+	if err != nil {
+		return err
+	}
+	if region == "" {
+		_, err = fmt.Fprintf(w, "%s: no region, every backend\n", a)
+		return err
+	}
+	_, err = fmt.Fprintf(w, "%s: region %s (matched by %s), then %s\n", a, region, by, strings.Join(append(fallback, "every backend"), ", "))
+	return err
+}
+
 // printGeoIP loads the GeoIP database as a reload would, and prints how
 // many of its networks land in each region. A region with countries or
 // continents and no network is a warning: usually a code the database does
@@ -183,6 +198,11 @@ func printGeoIP(w io.Writer, cfg *config.Config) error {
 	return nil
 }
 
+// printCheckMath shows, per health check, what its parameters mean in time
+// and in false alarms. The first line assumes 1% of the probes of a healthy
+// backend are lost, each on its own. The next ones drop that assumption: the
+// same loss in bursts, which is how it really comes, and a backend that is
+// neither healthy nor dead.
 func printCheckMath(w io.Writer, cfg *config.Config) {
 	names := make([]string, 0, len(cfg.Checks))
 	for n := range cfg.Checks {
