@@ -20,7 +20,7 @@ COPY internal/xdpfilter/bpf/filter.c ./internal/xdpfilter/bpf/
 COPY scripts/bpf-build.sh ./scripts/
 RUN for order in el eb; do sh scripts/bpf-build.sh $order internal/xdpfilter/bpf/filter_$order.o; done
 
-FROM registry.access.redhat.com/hi/go:1.27-fips-builder@sha256:aa6169c573fe056c317ecd61cb4ca82ea4f7e8e0ef1fb6265817897249b0e95e AS build
+FROM registry.access.redhat.com/hi/go:1.27-fips-builder@sha256:7b3cbc98f4c75f1c55f63e947fbbf43cb42ec9fae1db40d7adc2119c7a89195c AS build
 ARG VERSION=devel
 WORKDIR /src
 COPY go.mod go.sum ./
