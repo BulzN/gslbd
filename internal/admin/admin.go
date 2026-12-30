@@ -75,6 +75,9 @@ func Handler(o Options) http.Handler {
 	// matching answered queries as NDJSON until limit lines, the client
 	// leaves, or 10 minutes pass. Nothing is recorded while nobody reads.
 	mux.HandleFunc("GET /api/v1/log", func(w http.ResponseWriter, r *http.Request) {
+		if !o.private(w, r) {
+			return
+		}
 		q, err := querylog.Parse(r.URL.Query().Get("q"))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -305,15 +308,32 @@ func Handler(o Options) http.Handler {
 	// Peers (health.peers) read this node's probe verdicts here: probe
 	// address:port -> up, for checked backends whose probe has answered.
 	// The address alone is not enough: one IP on two ports is two probes.
-	mux.HandleFunc("GET /api/v1/votes", func(w http.ResponseWriter, _ *http.Request) {
+	// When a nonce is given and the shared token is long enough, the answer
+	// carries a Proof like /api/v1/shared.
+	mux.HandleFunc("GET /api/v1/votes", func(w http.ResponseWriter, r *http.Request) {
+		body, err := json.Marshal(votes(snap.Load()))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(votes(snap.Load()))
+		if nonce := r.URL.Query().Get("nonce"); len(o.Token) >= MinSharedToken && len(nonce) >= 16 && len(nonce) <= 64 {
+			w.Header().Set(ProofHeader, Proof(o.Token, nonce, body))
+		}
+		_, _ = w.Write(body)
 	})
-	mux.HandleFunc("GET /debug/pprof/", pprof.Index)
-	mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
-	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
-	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
-	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
+	pprofGate := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if o.private(w, r) {
+				h(w, r)
+			}
+		}
+	}
+	mux.HandleFunc("GET /debug/pprof/", pprofGate(pprof.Index))
+	mux.HandleFunc("GET /debug/pprof/cmdline", pprofGate(pprof.Cmdline))
+	mux.HandleFunc("GET /debug/pprof/profile", pprofGate(pprof.Profile))
+	mux.HandleFunc("GET /debug/pprof/symbol", pprofGate(pprof.Symbol))
+	mux.HandleFunc("GET /debug/pprof/trace", pprofGate(pprof.Trace))
 	servePage(mux, &o)
 	// A browser on the operator's machine must not be usable to change
 	// anything from another site's page (CSRF).
@@ -334,6 +354,20 @@ func (o *Options) writable(w http.ResponseWriter, r *http.Request) bool {
 	if o.who(r) == "" {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="gslbd"`)
 		http.Error(w, "admin token required", http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+// private admits a request for the query log or a profile. On loopback it
+// needs no token, and outside loopback it needs the shared admin token.
+func (o *Options) private(w http.ResponseWriter, r *http.Request) bool {
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil && ap.Addr().Unmap().IsLoopback() {
+		return true
+	}
+	if o.who(r) == "" {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="gslbd"`)
+		http.Error(w, "admin token required outside loopback", http.StatusUnauthorized)
 		return false
 	}
 	return true

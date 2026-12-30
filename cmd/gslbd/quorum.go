@@ -3,6 +3,8 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/hmac"
+	crand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BulzN/gslbd/internal/admin"
 	"github.com/BulzN/gslbd/internal/config"
 	"github.com/BulzN/gslbd/internal/health"
 	"github.com/BulzN/gslbd/internal/state"
@@ -65,7 +68,7 @@ func (d *daemon) vote(client *http.Client) {
 	var wg sync.WaitGroup
 	for i, base := range peers {
 		wg.Go(func() {
-			reads[i].votes, reads[i].err = fetchVotes(client, base)
+			reads[i].votes, reads[i].err = fetchVotes(client, base, d.token)
 		})
 	}
 	wg.Wait()
@@ -121,16 +124,19 @@ func (d *daemon) vote(client *http.Client) {
 }
 
 // maxVotes bounds what is read from a peer. The votes are about 20 bytes
-// an address; the status a 0.1 peer answers with is about 460.
+// an address, and the status a 0.1 peer answers with is about 460.
 const maxVotes = 32 << 20
 
 // fetchVotes returns a peer's local probe verdicts from GET /api/v1/votes
 // (probe address:port -> up), or from GET /api/v1/status on a peer that
-// predates it (address -> up). A missing key is an abstention, not a down vote.
-func fetchVotes(client *http.Client, base string) (map[string]bool, error) {
+// predates it (address -> up). When token is long enough to share across
+// nodes, /api/v1/votes must carry a matching Proof for a fresh nonce.
+// A missing key is an abstention, not a down vote.
+func fetchVotes(client *http.Client, base, token string) (map[string]bool, error) {
 	base = strings.TrimRight(base, "/")
 	var votes map[string]bool
-	found, err := getJSON(client, base+"/api/v1/votes", &votes)
+	nonce := crand.Text()
+	found, err := getJSON(client, base+"/api/v1/votes?nonce="+nonce, token, nonce, &votes)
 	if err != nil || found {
 		return votes, err
 	}
@@ -143,7 +149,7 @@ func fetchVotes(client *http.Client, base string) (map[string]bool, error) {
 			} `json:"backends"`
 		} `json:"domains"`
 	}
-	if found, err = getJSON(client, base+"/api/v1/status", &doc); err != nil || !found {
+	if found, err = getJSON(client, base+"/api/v1/status", "", "", &doc); err != nil || !found {
 		return nil, cmp.Or(err, errors.New("no /api/v1/status"))
 	}
 	votes = map[string]bool{}
@@ -159,7 +165,8 @@ func fetchVotes(client *http.Client, base string) (map[string]bool, error) {
 }
 
 // getJSON decodes url's JSON answer into v. found is false on a 404.
-func getJSON(client *http.Client, url string, v any) (found bool, err error) {
+// When nonce is set and token is long enough, the answer must carry a Proof.
+func getJSON(client *http.Client, url, token, nonce string, v any) (found bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), client.Timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -179,7 +186,14 @@ func getJSON(client *http.Client, url string, v any) (found bool, err error) {
 		return false, fmt.Errorf("%s: %s", url, resp.Status)
 	}
 	// A body cut at the limit fails to decode: an error, never a partial view.
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxVotes)).Decode(v); err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxVotes))
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", url, err)
+	}
+	if nonce != "" && len(token) >= admin.MinSharedToken && !hmac.Equal([]byte(resp.Header.Get(admin.ProofHeader)), []byte(admin.Proof(token, nonce, body))) {
+		return false, errors.New("its admin token is not the one of this node")
+	}
+	if err := json.Unmarshal(body, v); err != nil {
 		return false, fmt.Errorf("%s: %w", url, err)
 	}
 	return true, nil

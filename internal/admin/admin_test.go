@@ -12,6 +12,7 @@ import (
 
 	"github.com/BulzN/gslbd/internal/config"
 	"github.com/BulzN/gslbd/internal/health"
+	"github.com/BulzN/gslbd/internal/querylog"
 	"github.com/BulzN/gslbd/internal/state"
 	"github.com/BulzN/gslbd/internal/telemetry"
 )
@@ -106,6 +107,47 @@ func TestOverrideLogged(t *testing.T) {
 	}
 	if strings.Contains(got, "10.0.0.2") {
 		t.Fatalf("a refused change was logged:\n%s", got)
+	}
+}
+
+func TestPrivateEndpointsAndVoteProof(t *testing.T) {
+	pins, _ := state.OpenPins("")
+	var snap atomic.Pointer[state.Snapshot]
+	snap.Store(snapshot(t, 1, 1, pins))
+	var ready atomic.Bool
+	ready.Store(true)
+	token := strings.Repeat("test-token-", 3)
+	h := Handler(Options{Snap: &snap, Registry: &telemetry.Registry{}, Ready: &ready, QueryLog: querylog.NewHub(), Pins: pins, Token: token})
+
+	for _, path := range []string{"/api/v1/log?limit=1&q=rcode+==+NOPE", "/debug/pprof/", "/debug/pprof/cmdline"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "192.0.2.10:40000"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("remote %s without token = %d, want 401", path, rec.Code)
+		}
+		req = httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "192.0.2.10:40000"
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code == http.StatusUnauthorized {
+			t.Fatalf("remote %s with token = 401", path)
+		}
+		req = httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "127.0.0.1:40000"
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code == http.StatusUnauthorized {
+			t.Fatalf("loopback %s without token = 401", path)
+		}
+	}
+
+	nonce := strings.Repeat("nonce-", 3)
+	rec := get(h, "/api/v1/votes?nonce="+nonce)
+	if rec.Code != http.StatusOK || rec.Header().Get(ProofHeader) != Proof(token, nonce, rec.Body.Bytes()) {
+		t.Fatalf("votes proof = %q, body = %s", rec.Header().Get(ProofHeader), rec.Body.String())
 	}
 }
 

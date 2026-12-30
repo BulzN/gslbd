@@ -13,6 +13,7 @@
 FROM --platform=$BUILDPLATFORM debian:stable-slim@sha256:09afc6087a444deec19abd798c3329eb75ced50e45e37455e4fe638ef4bc84db AS bpf
 RUN apt-get update \
  && apt-get install -y --no-install-recommends clang llvm libbpf-dev \
+ && rm -rf /var/lib/apt/lists/* \
  && ln -sf /usr/include/$(uname -m)-linux-gnu/asm /usr/include/asm
 WORKDIR /src
 COPY internal/xdpfilter/bpf/filter.c ./internal/xdpfilter/bpf/

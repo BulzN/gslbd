@@ -43,8 +43,8 @@ flowchart LR
 | Interface | Reached from | Checked by |
 |---|---|---|
 | DNS over UDP and TCP (`listen.dns`) | The internet | A parser that refuses what it does not know, see [compliance](compliance.md#application-layer-dns) |
-| Admin HTTP (`listen.admin`): `/metrics`, `/healthz`, `/readyz`, `/api/v1/…`, `/debug/pprof/`, the operator page | 127.0.0.1:9353, unless the operator binds it to something else | Reading needs no token. Changing needs loopback, the token, and a `Host` that is an address or `localhost` |
-| `health.peers` (HTTP client) | The peers' admin addresses | Size limits. For overrides, a proof (HMAC) that the peer holds the token |
+| Admin HTTP (`listen.admin`): `/metrics`, `/healthz`, `/readyz`, `/api/v1/…`, `/debug/pprof/`, the operator page | 127.0.0.1:9353, unless the operator binds it to something else | Status and metrics need no token. Outside loopback, `/api/v1/log` and `/debug/pprof/` need the token. Changing needs loopback, the token, and a `Host` that is an address or `localhost` |
+| `health.peers` (HTTP client) | The peers' admin addresses | Size limits, and a proof (HMAC) over a fresh nonce that the peer holds the token |
 | Probes: HTTP, HTTPS, TCP, UDP, DNS (client) | Backends | Timeouts, and a limit on what is read |
 | OTLP and dnstap (client) | Collectors | Fixed buffers. A slow collector loses data, never queries |
 | Configuration, GeoIP database, key files, pins file | The host's file system | The schema. `-check` before use. A bad file leaves the running configuration in place |
@@ -69,10 +69,10 @@ The order is that of the harm, times how easy it is.
 | **Private keys leak** | They are read from files and never logged or served | none | Whoever can read the process or its files has them. There is no HSM support |
 | **Traffic is steered by a stranger** through the admin interface | Loopback only, token, no cross-site requests, no foreign `Host`. Each change is logged with who made it | `TestOverrideForm`, `TestPageHeaders`, `TestSharedOverrides` | Whoever is on the host and holds the token |
 | **A peer lies** | One vote is not a majority. Overrides need the token, and a time far in the future is refused | `TestQuorumPeers`, `TestSharedOverrides` | A peer that was taken over with its token steers traffic on all nodes |
-| **Someone between the nodes** changes what they read | Overrides carry a proof over a fresh random number | `TestSharedOverrides` | Votes are plain HTTP without a proof, so that person can cast the vote of each peer. Use a private network or a tunnel |
+| **Someone between the nodes** changes what they read | Votes and overrides carry a proof (HMAC) over a fresh random number | `TestQuorumPeers`, `TestSharedOverrides` | The 0.1 `/api/v1/status` fallback, or a configuration with no 32-character admin token. Use a private network or a tunnel |
 | **A backend or a network fault** takes everything out | Quorum, `up_threshold`, `fail_open`, several failures in a row before a change | `make dst`, `make chaos` | A service that answers its probe and is broken otherwise |
 | **False error reports** (RFC 9567) alarm the operator | They count only over TCP or with a valid cookie, and are rate limited | `TestReportsAreRateLimited` | An attacker with a real address can still send some |
-| **Privacy**: names and client addresses in logs | The query log is off until somebody reads it, and dnstap until it is configured. gslbd writes neither to disk | none | Whoever can read the admin address sees the queries |
+| **Privacy**: names and client addresses in logs | The query log is off until somebody reads it, and dnstap until it is configured. Outside loopback, `/api/v1/log` and `/debug/pprof/` need the admin token. gslbd writes neither to disk | `TestPrivateEndpointsAndVoteProof` | Whoever is on loopback, or holds the admin token on the management network |
 | **A dependency is malicious or vulnerable** | Few modules, hashes in `go.sum`, `make vuln` on every change, notices and a bill of materials in each release | CI | A new attack that nobody has reported yet |
 | **A release is replaced or built from other code** | Signatures and provenance tied to the workflow and the tag. The job that signs runs no code of the repository. Releases only from a tree that passes every check | The workflow verifies its own output | Whoever takes over the maintainer's account can release anything, properly signed |
 
@@ -93,8 +93,8 @@ These places decide whether the above holds. A change to them deserves the close
 
 ## 5. Known and accepted
 
-1. **Reading the admin interface needs no token**, and that includes the query log and
-   `/debug/pprof/`. With `health.peers` it cannot stay on loopback. Bind it to a
+1. **Reading status and metrics on the admin interface needs no token**, whereas `/api/v1/log` and
+   `/debug/pprof/` need the admin token outside loopback. With `health.peers` the admin listener cannot stay on loopback. Bind it to a
    management network and let only the peers and the monitoring in.
 2. **The admin interface is HTTP.** The token is accepted over loopback only, and never sent to a peer.
 3. **A new signature costs a client one packet and the server 20 to 60 µs.** Signing in advance

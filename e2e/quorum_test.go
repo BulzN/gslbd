@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BulzN/gslbd/internal/admin"
 	"github.com/miekg/dns"
 )
 
@@ -17,8 +18,9 @@ import (
 // endpoint, or, set as old, only the status of a 0.1 release.
 type peer struct {
 	srv   *httptest.Server
-	down  atomic.Value // string: the address this peer's probe sees down; "" none
+	down  atomic.Value // string: the address this peer's probe sees down, "" none
 	old   atomic.Bool  // answer 404 on /api/v1/votes, like a 0.1 peer
+	forged atomic.Bool // send an invalid Gslbd-Proof header
 	reads atomic.Int64
 }
 
@@ -34,7 +36,14 @@ func newPeer(t *testing.T, known ...string) *peer {
 			for _, a := range known {
 				votes[a] = a != down
 			}
-			_ = json.NewEncoder(w).Encode(votes)
+			body, _ := json.Marshal(votes)
+			w.Header().Set("Content-Type", "application/json")
+			if p.forged.Load() {
+				w.Header().Set(admin.ProofHeader, strings.Repeat("0", 64))
+			} else if nonce := r.URL.Query().Get("nonce"); nonce != "" {
+				w.Header().Set(admin.ProofHeader, admin.Proof(e2eAdminToken, nonce, body))
+			}
+			_, _ = w.Write(body)
 		case r.URL.Path == "/api/v1/status" && p.old.Load():
 			// A 0.1 peer with a large configuration: 6,000 backends of its
 			// own, about 1.5 MiB, more than 0.2's reader took before it read
@@ -63,9 +72,9 @@ func newPeer(t *testing.T, known ...string) *peer {
 
 // TestQuorumPeers runs multi-vantage health against two stand-in peers: a
 // backend this node sees up is withdrawn when both peers vote it down (2 of
-// 3) and not when one does (1 of 3); a peer that stops answering abstains,
-// is counted and logged; and a 0.1 peer with a status over 1 MiB is still
-// read, from /api/v1/status.
+// 3) and not when one does (1 of 3), a peer that stops answering or lacks
+// the shared token abstains, is counted and logged, and a 0.1 peer with a
+// status over 1 MiB is still read, from /api/v1/status.
 func TestQuorumPeers(t *testing.T) {
 	a, b := newBackend(t, "127.0.0.86"), newBackend(t, "127.0.0.87")
 	p1, p2 := newPeer(t, a.IP, b.IP), newPeer(t, a.IP, b.IP)
@@ -120,6 +129,16 @@ domains:
 	if ok := d.metric(`gslb_quorum_peer_reads_total{result="ok"}`); ok == 0 {
 		t.Fatal("no successful peer read counted")
 	}
+
+	// A peer whose proof does not match the shared token is refused and
+	// abstains, so a man-in-the-middle cannot cast its vote.
+	p1.forged.Store(true)
+	d.waitAnswers(5*time.Second, app, a.IP, b.IP)
+	if !strings.Contains(d.logs.String(), "admin token is not the one of this node") {
+		t.Fatal("forged vote proof was not logged")
+	}
+	p1.forged.Store(false)
+	d.waitAnswers(5*time.Second, app, b.IP)
 }
 
 // TestQuorumSlowPeers: peers that hang (each read waits out the 500 ms
