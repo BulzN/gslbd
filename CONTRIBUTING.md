@@ -13,7 +13,7 @@ make. Docker is needed for the Linux suites, the image and the XDP program.
 
 ```sh
 go build ./cmd/gslbd   # the server, without the XDP filter
-make bpf               # compile the XDP program; go build then includes it
+make bpf               # compile the XDP program, go build then includes it
 make image             # the container image, as released
 ```
 

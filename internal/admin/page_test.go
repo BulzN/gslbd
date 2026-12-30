@@ -122,7 +122,7 @@ func TestBoard(t *testing.T) {
 	has(typed, "&#34;&gt;&lt;b&gt;x&lt;/b&gt;")
 	lacks(body("/board?q="+url.QueryEscape(`<b>x</b>`)), "<b>x</b>")
 
-	// A domain larger than the budget has a page to itself; the next ones
+	// A domain larger than the budget has a page to itself, and the next ones
 	// share one.
 	ls := []listed{{total: 250}, {total: 10}, {total: 10}}
 	if page, n, at := pageOf(ls, 1); len(page) != 1 || n != 2 || at != 1 {
@@ -180,7 +180,7 @@ func TestOverrideForm(t *testing.T) {
 
 	// Someone sets the weight to 70 while a page that showed drain/100 is
 	// open. Changing the weight from that page is refused and says what it
-	// is now; changing only the state applies and keeps the 70.
+	// is now. Changing only the state applies and keeps the 70.
 	if err := pins.Update(a, func(o state.Override) (state.Override, bool) { o.Weight = 70; return o, true }); err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func mustAddr(t *testing.T, s string) netip.Addr {
 
 // BenchmarkBoard is one reload of the board, the first page, with 500 and
 // 10,000 checked backends, plain and gzipped. The summary and the filter
-// read every backend; the page written stays about rowBudget backends.
+// read every backend, while the page written stays about rowBudget backends.
 func BenchmarkBoard(b *testing.B) {
 	for _, n := range []int{100, 2000} {
 		for _, enc := range []string{"", "gzip"} {
