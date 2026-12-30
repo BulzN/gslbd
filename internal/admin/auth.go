@@ -43,13 +43,15 @@ func tokenOf(r *http.Request) string {
 }
 
 func (o *Options) setAdminCookie(w http.ResponseWriter, token string) {
-	// Secure is unset: the admin port is HTTP on loopback. A Secure cookie
-	// would not be sent, and the form writes would fail.
-	http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: HTTP loopback, see above
+	// Secure is on: writes are accepted only from loopback, which browsers
+	// treat as a secure context over HTTP (W3C Secure Contexts §3.2), while
+	// refusing to send the cookie over plain HTTP to any other address.
+	http.SetCookie(w, &http.Cookie{
 		Name:     adminCookie,
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   true,
 		SameSite: http.SameSiteStrictMode,
 	})
 }

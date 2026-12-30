@@ -60,7 +60,7 @@ It does not mean the work is half done.
 | Signed images and files (Sigstore cosign, keyless) | From v0.4.0 on. `.github/workflows/build.yml` signs the image index, every platform image in it, and `SHA256SUMS`. There is no key to lose: the certificate names the workflow file and the tag |
 | SLSA provenance | From v0.4.0 on, for the image and the tarballs, together with an SPDX bill of materials. The design is that of SLSA v1 **Build Level 3** on GitHub: hosted runners, a reusable workflow that isolates the build from its caller, and signing in a job of its own that runs no code of this repository, so that the build cannot reach the identity it is signed with. The image gets its tags only after that. The level is this project's own reading of the specification. Nobody has audited it |
 | OpenSSF Scorecard | `.github/workflows/scorecard.yml` runs it weekly and on every push to `main`, and publishes the result. What it can and cannot reach is [below](#openssf-scorecard) |
-| OpenSSF OSPS Baseline (v2026.08.28) | [.bestpractices.json](../.bestpractices.json) says for each of the 64 controls whether it is met, and where the evidence is. One is not and cannot be while there is one maintainer: a second person who approves every change (OSPS-QA-07.01) |
+| OpenSSF OSPS Baseline (v2026.08.28) and Best Practices | [.bestpractices.json](../.bestpractices.json) holds the status and evidence for the Passing, Silver, Gold and 64 OSPS Baseline controls. All Passing, Baseline Level 1 and Baseline Level 2 controls are met; one Baseline Level 3 control (`OSPS-QA-07.01`, non-author approval) and one Silver control (`access_continuity`) cannot be met while there is one maintainer |
 | Policies | [SECURITY.md](../SECURITY.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [MAINTAINERS.md](../MAINTAINERS.md), [CHANGELOG.md](../CHANGELOG.md) and the [threat model](threat-model.md) |
 | Version control and CI | `.github/workflows/ci.yml` runs lint, secrets, vuln, test, dst, e2e, chaos and k8s-e2e on every push to `main` and every pull request. Dependabot covers modules, actions and the Dockerfile |
 
@@ -106,7 +106,7 @@ person. They are listed so that nobody reads the total as a verdict.
 | Check | Result to expect | Why |
 |---|---|---|
 | Binary-Artifacts | 10 | No binary is committed |
-| Branch-Protection | About 3 | A ruleset forbids deleting and force-pushing `main`. The next level needs a second person who approves changes |
+| Branch-Protection | 4 | A ruleset forbids deleting and force-pushing `main`, and requires a pull request with up-to-date status checks. The next level needs a second person who approves changes |
 | Code-Review, Contributors | 0 | One maintainer. An approval by oneself is not a review |
 | Maintained | 0 until the repository is 90 days old | Age |
 | Signed-Releases | Grows with each release from v0.4.0 on | It looks at the last five, and the first ones are not signed |

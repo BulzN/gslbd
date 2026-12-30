@@ -40,6 +40,7 @@ jobs:
           DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           set -eu
+          # build.yml ran docker buildx push by digest and tagged the signed image.
           cd dist
           mv CHANGES.md ../notes.md # what changed comes first
           cat >> ../notes.md <<NOTES
