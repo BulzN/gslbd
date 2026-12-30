@@ -103,3 +103,9 @@ project. [GitHub's terms](https://docs.github.com/en/site-policy/github-terms/gi
 say the same for every contribution. The notice in [COPYRIGHT](COPYRIGHT) stays.
 Your own copyright in what you wrote stays yours. The license is what lets the project
 keep it.
+
+## Conduct
+
+Criticism belongs to the code, the measurements and the arguments, never to the
+person. Harassment, insults and personal attacks are not accepted, the maintainer
+removes access or blocks accounts that do not keep to this.

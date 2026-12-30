@@ -237,6 +237,49 @@ func TestOverrideForm(t *testing.T) {
 	}
 }
 
+func TestLoginCookie(t *testing.T) {
+	pins, _ := state.OpenPins("")
+	h := handler(t, snapshot(t, 1, 1, pins), pins, nil)
+	if rec := get(h, "/login"); rec.Code != http.StatusOK {
+		t.Fatalf("GET /login = %d", rec.Code)
+	}
+	login := func(token, host, remote string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"token": {token}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Host, req.RemoteAddr = host, remote
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := login("wrong", "127.0.0.1:9353", "127.0.0.1:40000"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token: %d", rec.Code)
+	}
+	if rec := login("test-token", "127.0.0.1:9353", "192.0.2.1:40000"); rec.Code != http.StatusForbidden {
+		t.Fatalf("remote login: %d", rec.Code)
+	}
+	rec := login("test-token", "127.0.0.1:9353", "127.0.0.1:40000")
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("valid login: %d", rec.Code)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != adminCookie || !cookies[0].Secure || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("cookie = %+v", cookies)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/backend/10.0.0.1", strings.NewReader(url.Values{
+		"state": {"drain"}, "weight": {"100"}, "was_state": {"auto"}, "was_weight": {"100"},
+	}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.AddCookie(cookies[0])
+	req.Host, req.RemoteAddr = "127.0.0.1:9353", "127.0.0.1:40000"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther || pins.Get(mustAddr(t, "10.0.0.1")).State != state.PinDrain {
+		t.Fatalf("write with cookie: %d", w.Code)
+	}
+}
+
 func mustAddr(t *testing.T, s string) netip.Addr {
 	t.Helper()
 	a, err := netip.ParseAddr(s)
