@@ -45,7 +45,7 @@ type Options struct {
 	// which value. nil: slog.Default().
 	Log *slog.Logger
 	// Token is the shared secret a write must present. Empty refuses every
-	// write. Who is the identity written to the audit log; empty means
+	// write. Who is the identity written to the audit log, and empty means
 	// "operator". The token itself is never logged.
 	Token string
 	Who   string
@@ -135,7 +135,7 @@ func Handler(o Options) http.Handler {
 	// it (HAProxy's "set server state" and "set weight", gdnsd's
 	// admin_state): PUT /api/v1/pins/<address>?state=auto|up|drain|down
 	// &weight=<percent of the configured weight>. was_state and was_weight
-	// are the values the client last saw; if either field being changed no
+	// are the values the client last saw. If either field being changed no
 	// longer holds that value, the write is refused. A parameter left out
 	// keeps its value. The answer is every override in place.
 	mux.HandleFunc("GET /api/v1/pins", func(w http.ResponseWriter, _ *http.Request) {
@@ -464,11 +464,11 @@ type BackendStatus struct {
 	Region   string `json:"region,omitempty"`
 	Checked  bool   `json:"checked"`       // false: no health check configured
 	Up       bool   `json:"up"`            // what DNS is serving (majority, when peers are set)
-	LocalUp  bool   `json:"local_up"`      // this process's probe; peers vote on this, not on up
+	LocalUp  bool   `json:"local_up"`      // this process's probe, peers vote on this, not on up
 	Pin      string `json:"pin,omitempty"` // operator override, absent on auto
-	// The operator's weight override, in percent of weight; 100 when none.
+	// The operator's weight override, in percent of weight, 100 when none.
 	WeightPercent uint32 `json:"weight_percent"`
-	// What was last reported of its capacity, in percent; 100 when nothing is.
+	// What was last reported of its capacity, in percent, 100 when nothing is.
 	Capacity uint32 `json:"capacity"`
 	// With affinity only: estimated first answers since the configuration
 	// was loaded, the share of the domain's answers that is, and the share

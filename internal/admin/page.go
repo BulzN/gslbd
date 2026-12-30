@@ -49,7 +49,7 @@ var (
 // else: default-src 'none' leaves no source for scripts, so none runs, inline
 // or not. frame-ancestors 'self' lets the shell frame the board and no other
 // site frame either (clickjacking). Chrome DevTools may probe
-// /.well-known/appspecific/com.chrome.devtools.json on localhost; that
+// /.well-known/appspecific/com.chrome.devtools.json on localhost. That
 // request is not part of this page, and the policy blocks it.
 const pagePolicy = "default-src 'none'; style-src 'self'; img-src 'self'; frame-src 'self'; " +
 	"form-action 'self'; frame-ancestors 'self'; base-uri 'none'"
@@ -88,7 +88,7 @@ type view struct {
 	Q         string // as typed, trimmed
 	q         string // lower case, for matching
 	Attention bool
-	Page      int // from 1; past the last page shows the last
+	Page      int // from 1, past the last page shows the last
 	Live      bool
 	Every     int // seconds between reloads of the board
 }
@@ -683,7 +683,7 @@ func (p *pages) backendSet(w http.ResponseWriter, r *http.Request) {
 	back := v.values(v.Page)
 	back.Set("done", a.String())
 	// Not an open redirect: the target is always the path "/" of this
-	// server; only its query comes from the form, encoded.
+	// server, and only its query comes from the form, encoded.
 	http.Redirect(w, r, "/?"+back.Encode(), http.StatusSeeOther) //nolint:gosec // G710: fixed path, see above
 
 }

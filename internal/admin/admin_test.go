@@ -122,7 +122,7 @@ func (d *discard) WriteHeader(int)             {}
 
 // BenchmarkStatus is GET /api/v1/status, which peers of 0.1 and scripts
 // read, with 500 and 10,000 checked backends, plain and gzipped. Its
-// cost is linear in the backends; it reports the bytes per answer.
+// cost is linear in the backends, and it reports the bytes per answer.
 func BenchmarkStatus(b *testing.B) {
 	for _, n := range []int{100, 2000} {
 		for _, enc := range []string{"", "gzip"} {
