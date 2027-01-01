@@ -10,7 +10,7 @@
 #   chromium        the browser the operator page is driven in (TestUI*),
 #                   headless, over the DevTools protocol on a pipe
 #   clang, llvm, libbpf-dev   to compile the XDP program (make bpf)
-FROM golang:1.27@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666
+FROM golang:1.27@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a
 RUN apt-get update \
  && apt-get install -y --no-install-recommends iproute2 python3-scapy wireguard-tools bind9-dnsutils unbound-host fstrm-bin bird2 chromium clang llvm libbpf-dev \
  && rm -rf /var/lib/apt/lists/* \
