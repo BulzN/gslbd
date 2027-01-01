@@ -4,6 +4,30 @@ What each release changes for a person who runs it. Security changes come first
 and say who is affected. A release cannot be built without its section here
 (`scripts/changes.sh`), and the section becomes the release notes.
 
+## 0.6.0 (2027-01-01)
+
+### Security
+
+- **Peer votes are authenticated.** When `lifecycle.admin_token` is at least 32
+  characters, `GET /api/v1/votes` signs its answer with `Gslbd-Proof` (HMAC-SHA-256
+  over a fresh random nonce), and peers check that proof before counting a vote.
+  A peer that predates `/api/v1/votes` (`v0.1.0`) is still read through
+  `/api/v1/status`.
+- **The query log and profiles need the admin token outside loopback.** On
+  `127.0.0.1` and `::1`, `/api/v1/log` and `/debug/pprof/` still work without a
+  token. When `listen.admin` is bound to a management network (for example with
+  `health.peers`), requests from other addresses must present `lifecycle.admin_token`.
+- The operator page's login cookie (`gslbd_admin`) now sets `Secure`.
+- `github.com/oschwald/maxminddb-golang/v2` is updated to `v2.10.1`, which bounds
+  node visits when verifying or walking a malformed MMDB search tree.
+- The `hi/go:1.27-fips-builder` base image is pinned to the current Grade-A
+  digest.
+
+### Changed
+
+- `scripts/bpf-build.sh` honors `CC`, `CFLAGS` and `STRIP` when set in the
+  environment.
+
 ## 0.5.0 (2026-12-28)
 
 ### Fixed
